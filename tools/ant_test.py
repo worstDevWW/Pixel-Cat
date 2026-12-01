@@ -42,8 +42,11 @@ sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat.llm import ant_tool as T  # noqa: E402
+from pixelcat.bootstrap import build_platform  # noqa: E402
+from pixelcat.adapters.llm import ant_tool as T  # noqa: E402
 from pixelcat.llm import external as X  # noqa: E402
+
+SECRETS = build_platform().secrets                 # keys.dat, as the app keeps it
 
 app = QApplication(sys.argv[:1])
 app.setQuitOnLastWindowClosed(False)
@@ -235,8 +238,8 @@ def main() -> int:  # noqa: C901 - a linear test script
                                                                               / "default.json"))
     import anthropic
     X.BASE_URLS["anthropic"] = BASE
-    from pixelcat.llm import anthropic_client as AC
-    ms = AC.list_models(X.Credentials(), "signin")
+    from pixelcat.adapters.llm import anthropic_client as AC
+    ms = AC.list_models(X.Credentials(secrets=SECRETS), "signin")
     check("...and the requests use the sign-in's token", [m["id"] for m in ms] == ["claude-sonnet-5-5"]
           and S["auth"][-1] == "Bearer tok-from-ant", S["auth"][-1][:20])
     APPROVE.unlink()
@@ -253,7 +256,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     check("sign out: ant signs the profile out, Pixel Cat's sign-in folder is gone",
           (FAKE / "logged_out").exists() and not T.signin_dir().exists())
     try:
-        AC.client(X.Credentials(), "signin")
+        AC.client(X.Credentials(secrets=SECRETS), "signin")
         msg = "made a client"
     except anthropic.CredentialsError as e:
         msg = str(e)
@@ -273,13 +276,15 @@ def app_flow() -> None:
 
     from pixelcat import persistence
     from pixelcat.app import PixelCatApp
-    from pixelcat.desktop import win32
+    from pixelcat.bootstrap import build_platform, build_providers
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
     from pixelcat.settings import load_config
 
     setup_logging(False)
     win32.set_dpi_awareness()
-    pet = PixelCatApp(app, load_config(), persistence.SavedState(autostart_asked=True), selftest=1)
+    pet = PixelCatApp(app, load_config(), persistence.SavedState(autostart_asked=True), selftest=1,
+                      platform=build_platform(), providers=build_providers())
     pet.save = lambda: None
     shutil.rmtree(T.tool_path().parent, ignore_errors=True)
     have = {"exe": None}
@@ -296,39 +301,39 @@ def app_flow() -> None:
     T.install = fake_install
     opened: list[str] = []
     webbrowser.open = lambda url, *a, **k: (opened.append(url), APPROVE.write_text("ok"))
-    n = len(pet._popups)
-    pet._anthropic_signin()
-    wait(lambda: len(pet._popups) > n)
-    ask = pet._popups[-1]
+    n = len(pet.popups.open)
+    pet.provider_settings._cli_signin("anthropic")
+    wait(lambda: len(pet.popups.open) > n)
+    ask = pet.popups.open[-1]
     text = ask.text.text()
     check("app: Sign in with Anthropic asks once, in plain words (helper, browser, Allow, billing, privacy)",
           ask.title == "Sign in with Anthropic" and "sign-in helper" in text and "Allow" in text
           and "Console" in text and "Anthropic" in text, text[:120])
     ask._finish(True)
-    wait(lambda: pet._ext_auth("anthropic") == "signin" and pet._ext_models("anthropic"), 30)
-    connected = [p for p in pet._popups if p.title == "Claude is connected"]
+    wait(lambda: pet.accounts.auth("anthropic") == "signin" and pet.accounts.models("anthropic"), 30)
+    connected = [p for p in pet.popups.open if p.title == "Claude is connected"]
     check("...one click: the helper is fetched, the browser opens, and Claude is connected with its models",
-          installs == [1] and opened and pet._ext_auth("anthropic") == "signin"
-          and [m["id"] for m in pet._ext_models("anthropic")] == ["claude-sonnet-5-5"] and bool(connected)
-          and S["auth"][-1] == "Bearer tok-from-ant", f"{installs} {opened[:1]} {pet._ext_auth('anthropic')}")
-    for p in list(pet._popups):
+          installs == [1] and opened and pet.accounts.auth("anthropic") == "signin"
+          and [m["id"] for m in pet.accounts.models("anthropic")] == ["claude-sonnet-5-5"] and bool(connected)
+          and S["auth"][-1] == "Bearer tok-from-ant", f"{installs} {opened[:1]} {pet.accounts.auth('anthropic')}")
+    for p in list(pet.popups.open):
         try:
             p._finish(False)
         except RuntimeError:
             pass
-    n = len(pet._popups)
-    pet._anthropic_signin()
-    wait(lambda: len(pet._popups) > n)
-    again = pet._popups[-1].text.text() if len(pet._popups) > n else ""
+    n = len(pet.popups.open)
+    pet.provider_settings._cli_signin("anthropic")
+    wait(lambda: len(pet.popups.open) > n)
+    again = pet.popups.open[-1].text.text() if len(pet.popups.open) > n else ""
     check("...next time (helper already here) it doesn't mention fetching it", "sign-in helper" not in again
           and "Allow" in again)
-    pet._popups[-1]._finish(False)
+    pet.popups.open[-1]._finish(False)
     (FAKE / "logged_out").unlink(missing_ok=True)
-    pet._ext_disconnect("anthropic")
+    pet.provider_settings.ext_disconnect("anthropic")
     wait(lambda: (FAKE / "logged_out").exists() and not T.signin_dir().exists())
-    check("app: Sign out signs Pixel Cat's profile out and forgets it", pet._ext_auth("anthropic") == ""
+    check("app: Sign out signs Pixel Cat's profile out and forgets it", pet.accounts.auth("anthropic") == ""
           and (FAKE / "logged_out").exists() and not T.signin_dir().exists())
-    for p in list(pet._popups):
+    for p in list(pet.popups.open):
         try:
             p._finish(False)
         except RuntimeError:

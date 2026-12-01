@@ -22,7 +22,7 @@ from PySide6.QtCore import QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat.desktop import win32  # noqa: E402
+from pixelcat.adapters.windows import win32  # noqa: E402
 from pixelcat.logsetup import setup_logging  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -39,13 +39,14 @@ def main() -> int:  # noqa: C901 - a linear test script
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     from pixelcat.app import PixelCatApp
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.engine.states import S
     from pixelcat.persistence import SavedState
     from pixelcat.settings import load_config
 
     saved = SavedState(autostart_asked=True)
     saved.tutorials_seen = ["ball"]             # (the first-time explanation is tested in menu/games_ui_test)
-    pet = PixelCatApp(app, load_config(), saved, selftest=0)
+    pet = PixelCatApp(app, load_config(), saved, selftest=0, platform=build_platform(), providers=build_providers())
     pet.save = lambda: None                     # never touch the real state.json
     pet.start()
     game, bw, brain = pet.game, pet.ball_win, pet.brain
@@ -55,7 +56,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     win32.cursor_pos = lambda: fake[0]          # type: ignore[assignment]
     win32.left_button_down = lambda: held[0]    # type: ignore[assignment]
     ticks: list[float] = []
-    real_tick = pet._tick
+    real_tick = pet.world.tick
 
     def timed_tick() -> None:
         t0 = time.perf_counter()
@@ -142,12 +143,12 @@ def main() -> int:  # noqa: C901 - a linear test script
         pet.overlay.grab().save(str(ROOT / "build" / "preview" / "cat_live.png"))
         check("the crown and the round-7 ball draw without errors", True)
         # fullscreen apps hide the ball too
-        pet._set_hidden(True)
+        pet.world._set_hidden(True)
         check("a fullscreen app hides the ball window", not bw.isVisible())
-        pet._set_hidden(False)
+        pet.world._set_hidden(False)
         pump(0.5)
         check("...and it comes back afterwards", bw.isVisible())
-        pet._open_menu()
+        pet.menus.open_menu()
         label = next((c.label for it in pet.menu.items for c in [it, *it.children] if c.key == "stopgame"), "")
         pet.menu.close()
         check("the menu says 'Stop playing ball' during a game", label == "Stop playing ball", label)

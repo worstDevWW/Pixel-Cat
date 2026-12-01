@@ -34,12 +34,16 @@ import webbrowser
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlparse
 
 from .. import paths
+from ..domain import MEDIA_ACTIONS, MODIFIERS, MOUSE_BUTTONS, SETTINGS_PAGES, find_windows, friendly
 from ..settings import Config
 from .agent import AgentError, DesktopAgent, ToolOutput
+
+if TYPE_CHECKING:
+    from ..ports import Platform
 
 log = logging.getLogger(__name__)
 
@@ -68,8 +72,7 @@ AGENT_TOOLS = {"look_at_screen", "read_window", "click", "type_text", "replace_t
 # the chat's eyes on the screen: read-only, so auto mode doesn't count them as actions
 SCREEN_EYES = {"look_at_screen", "read_window", "watch_screen"}
 # keys that may be held while using the mouse
-HELD_KEYS = {"ctrl": 0x11, "control": 0x11, "strg": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B,
-             "meta": 0x5B, "cmd": 0x5B}
+HELD_KEYS = MODIFIERS
 # shortcuts that close things / lock the PC: always a real confirmation (no ALWAYS)
 CLOSING_KEYS = {"alt+f4", "ctrl+w", "ctrl+shift+w", "ctrl+q", "ctrl+f4", "shift+delete", "win+l"}
 # shortcuts that open a command line or system menus: ask even in auto mode
@@ -109,11 +112,14 @@ class AppHooks:
 
 
 class ToolBox:
-    def __init__(self, cfg: Config, hooks: AppHooks) -> None:
+    def __init__(self, cfg: Config, hooks: AppHooks, *, platform: Platform, agent: DesktopAgent | None = None) -> None:
         self.cfg = cfg
         self.hooks = hooks
+        self.platform = platform
+        self.profile = platform.profile       # the platform's words, shortcuts and app table
+        self.folders = platform.folders       # the user's real Documents, Desktop ... (the platform's)
         self.specs: dict[str, ToolSpec] = {}
-        self.agent = DesktopAgent(cfg, hooks.own_pid)
+        self.agent = agent if agent is not None else DesktopAgent(cfg, hooks.own_pid, platform=platform)
         self._admin_seen: set[str] = set()   # apps Windows refused to start without admin rights
         self._register()
 
@@ -123,18 +129,20 @@ class ToolBox:
              background: bool = False, group: str = "") -> None:
         self.specs[name] = ToolSpec(name, desc, props, required, confirm, run, describe, llm, background, group)
 
-    def _register(self) -> None:
-        from ..desktop import control
-        from ..desktop.inputs import BUTTONS
+    def _apps(self) -> dict[str, list[str]]:
+        """open_app's table (name -> command): the platform's own, else the config's."""
+        return self.profile.app_commands() or self.cfg.apps
 
-        apps = sorted(self.cfg.apps)
+    def _register(self) -> None:
+        pr = self.profile
+        apps = sorted(self._apps())
         s = {"type": "string"}
-        start_menu = " or any app installed in the Start menu" if self.cfg.allow_start_menu_apps else ""
+        start_menu = f" or any app installed in the {pr.app_menu}" if self.cfg.allow_start_menu_apps else ""
         # read-only / in-app -----------------------------------------------------------
         self._add("get_time", "Get the current local date and time.", {}, [], "none",
                   self._get_time, lambda a: "tell the time")
         self._add("system_info", "Battery, RAM, CPU, disk space and uptime.", {}, [], "none",
-                  lambda a: control.system_info(), lambda a: "check the system")
+                  lambda a: self.platform.system.system_info(), lambda a: "check the system")
         self._add("list_windows", "List the open app windows (app name and title).", {}, [], "none",
                   self._list_windows, lambda a: "list open windows")
         self._add("list_files", "List files in a folder (aliases as for open_folder).", {"folder": s}, ["folder"], "none",
@@ -172,14 +180,14 @@ class ToolBox:
                   "at the end of a part.",
                   {"url": s, "start": {"type": "integer"}}, ["url"], "soft", self._read_web_page,
                   lambda a: f"read the web page {a['url']}", background=True, group="web")
-        self._add("open_folder", "Open a folder in File Explorer. Use aliases: desktop, documents, downloads, "
+        self._add("open_folder", f"Open a folder in {pr.file_manager}. Use aliases: desktop, documents, downloads, "
                   "pictures, music, videos, notes, or a path inside them.", {"folder": s}, ["folder"], "soft",
                   self._open_folder, lambda a: f"open the folder {a['_path']}")
-        self._add("open_settings", "Open a Windows Settings page.",
-                  {"page": {"type": "string", "enum": sorted(control.SETTINGS_PAGES)}}, ["page"], "soft",
+        self._add("open_settings", f"Open a {pr.settings} page.",
+                  {"page": {"type": "string", "enum": sorted(SETTINGS_PAGES)}}, ["page"], "soft",
                   self._open_settings, lambda a: f"open the {a['page']} settings")
         self._add("media_control", "Control music/video playback (like the keyboard media keys).",
-                  {"action": {"type": "string", "enum": sorted(control.MEDIA_KEYS)}}, ["action"], "soft",
+                  {"action": {"type": "string", "enum": sorted(MEDIA_ACTIONS)}}, ["action"], "soft",
                   self._media, lambda a: f"press media {a['action'].replace('_', '/')}")
         self._add("copy_to_clipboard", "Copy text to the clipboard.", {"text": s}, ["text"], "soft",
                   lambda a: self.hooks.set_clipboard(a["text"]), lambda a: f"copy {len(a['text'])} characters to your clipboard")
@@ -196,8 +204,8 @@ class ToolBox:
         self._add("create_note", "Create a new .txt or .md note file. folder: alias or path inside allowed folders "
                   "(default 'notes').", {"folder": s, "filename": s, "content": s}, ["filename", "content"], "hard",
                   self._create_note, lambda a: f"create the file {a['_target']} ({len(a['content'])} characters)")
-        self._add("lock_screen", "Lock the PC (Windows+L).", {}, [], "hard",
-                  lambda a: "Locked the PC." if control.lock_screen() else "Could not lock the PC.",
+        self._add("lock_screen", f"Lock the PC ({pr.lock_keys}).", {}, [], "hard",
+                  lambda a: "Locked the PC." if self.platform.system.lock_screen() else "Could not lock the PC.",
                   lambda a: "lock your PC")
         # seeing and using the desktop ---------------------------------------------------
         eyes = "none" if self._local_model() else "soft"
@@ -205,7 +213,7 @@ class ToolBox:
                "leave empty for the window you used last"}
         num = {"type": "integer"}
         pos = {"type": "number"}
-        mods = {"type": "string", "description": "keys held down meanwhile: ctrl, shift, alt, win, or e.g. 'ctrl+shift'"}
+        mods = {"type": "string", "description": f"keys held down meanwhile: {pr.held_hint}, or e.g. 'ctrl+shift'"}
         self._add("look_at_screen", "SEE a window (or the whole screen when target is empty): returns a screenshot "
                   "with pink numbered boxes on the clickable elements plus their list. Use it to find buttons and "
                   "to check that an action worked.", {"target": tgt}, [], eyes, self._look,
@@ -218,7 +226,7 @@ class ToolBox:
                   "back, forward. clicks: 2 = double-click, 3 = triple-click (selects a line or paragraph). keys = "
                   "held while clicking ('ctrl' opens a link in a new tab / adds to a selection, 'shift' selects a "
                   "range). hold = seconds to keep the button pressed (a long press).",
-                  {"element": num, "x": pos, "y": pos, "button": {"type": "string", "enum": list(BUTTONS)},
+                  {"element": num, "x": pos, "y": pos, "button": {"type": "string", "enum": list(MOUSE_BUTTONS)},
                    "clicks": num, "double": {"type": "boolean"}, "keys": mods, "hold": {"type": "number"}}, [], "soft",
                   self._click, lambda a: f"{a['_verb']} {a['_what']}", background=True, group="desktop")
         self._add("drag", "DRAG like a hand on the mouse: press at one place, move, let go at another. Moves game "
@@ -240,7 +248,7 @@ class ToolBox:
                   lambda a: f"move the mouse onto {a['_what']}", background=True, group="desktop")
         self._add("zoom", "ZOOM in or out (maps, pictures, web pages, documents, design apps) at an element or a spot "
                   "(x, y in your latest screenshot); without one: the middle of the window (target). steps 1-10 "
-                  "(default 3). how: 'wheel' = ctrl + mouse wheel (default, works in most apps), 'pinch' = two "
+                  f"(default 3). how: 'wheel' = {pr.zoom} + mouse wheel (default, works in most apps), 'pinch' = two "
                   "fingers like on a touch screen (maps, photo apps). Returns a screenshot afterwards.",
                   {"direction": {"type": "string", "enum": ["in", "out"]}, "steps": num, "element": num, "x": pos,
                    "y": pos, "how": {"type": "string", "enum": ["wheel", "pinch"]}, "target": tgt}, ["direction"],
@@ -250,11 +258,12 @@ class ToolBox:
                   "each item should be on its own line, the text must end with a line break. Several lines at once "
                   "are fine (one call). Only for writing new text - to change or fix text that is already there use "
                   "replace_text. element = id of a text field to click first. For a new document use press_keys "
-                  "ctrl+n first.",
+                  f"{pr.primary}+n first.",
                   {"text": s, "target": tgt, "element": num}, ["text"], "soft", self._type,
                   lambda a: f"type {len(a['text']):,} characters into {a['_label']}", background=True,
                   group="desktop")
-        self._add("replace_text", "CHANGE existing text in an editor (Notepad, VS Code, ...): replaces the exact "
+        self._add("replace_text", f"CHANGE existing text in an editor ({pr.text_editor}, VS Code, ...): "
+                  "replaces the exact "
                   "text 'old' with 'new' wherever it is in the document - use it to fix bugs, typos or lines. "
                   "'old' must be copied exactly from the document (include enough of the line to be unique); "
                   "'new' is what should stand there instead.",
@@ -262,7 +271,8 @@ class ToolBox:
                   self._replace, lambda a: f"replace {a['old'][:50]!r} with {a['new'][:50]!r} in {a['_label']}",
                   background=True, group="desktop")
         self._add("press_keys", "Press keys/shortcuts in a window, one or more separated by spaces: "
-                  "'ctrl+n', 'ctrl+s', 'enter', 'tab', 'esc', 'ctrl+a', 'down down enter', 'f5'. hold = seconds to "
+                  f"'{pr.primary}+n', '{pr.primary}+s', 'enter', 'tab', 'esc', '{pr.primary}+a', 'down down enter', "
+                  "'f5'. hold = seconds to "
                   "keep each one pressed (games: hold 'w' to walk, 'space' to charge).",
                   {"keys": s, "target": tgt, "hold": {"type": "number"}}, ["keys"], "soft", self._keys,
                   lambda a: f"press {a['_keys']}{a['_held']} in {a['_label']}", background=True, group="desktop")
@@ -302,7 +312,7 @@ class ToolBox:
                   "'wait for...', 'tell me when...', 'let me know if...', 'once X, do Y', 'at 5 pm do Z', 'keep an "
                   "eye on...'. After calling it, end your turn with one short sentence.",
                   {"event": {"type": "string", "enum": list(KINDS), "description":
-                             "notification = a new Windows notification (chat messages, emails, calls...); "
+                             f"notification = a new {pr.notification} (chat messages, emails, calls...); "
                              "window_text = a window shows a text (gone=true: until it no longer does, e.g. "
                              "'Downloading...'); window_opened / window_closed = a window appears / closes; file = a "
                              "file appears or changes, or any new file lands in a folder; time = at a clock time or "
@@ -342,11 +352,11 @@ class ToolBox:
                   lambda a: (f"OVERWRITE {a['_path']} with {len(a['content']):,} characters (a backup is kept)"
                              if a.get("_exists") else f"create the file {a['_path']} ({len(a['content']):,} characters)"),
                   background=True, group="files")
-        self._add("open_file", "Show a text file to the user in Notepad or VS Code (never runs it).",
+        self._add("open_file", f"Show a text file to the user in {pr.text_editor} or VS Code (never runs it).",
                   {"path": fp, "app": {"type": "string", "enum": ["notepad", "vscode"]}}, ["path"], "soft",
                   self._open_file, lambda a: f"open {a['_path'].name} in {a['app']}", background=True)
         # /force only (never offered to the model) ------------------------------------
-        self._add("force_end", "Force-end an app like Task Manager.", {"target": s}, ["target"], "hard",
+        self._add("force_end", f"Force-end an app like {pr.task_manager}.", {"target": s}, ["target"], "hard",
                   self._force_end, lambda a: f"FORCE-END {a['_plan'].label} right now - unsaved work in it will be lost"
                   " (if it needs admin rights, I'll ask you separately)", llm=False)
         self._add("run_as_admin", "Start an app as administrator.", {"name": s}, ["name"], "hard",
@@ -380,28 +390,24 @@ class ToolBox:
                     continue
                 raise ToolError(f"missing argument '{req}'")
         if name == "open_app":
-            from ..desktop import control
-
             key = str(a["name"]).strip().lower()
-            if key in self.cfg.apps:
-                a["_target"], a["_label"] = list(self.cfg.apps[key]), f"the app '{key}'"
+            apps = self._apps()
+            if key in apps:
+                a["_target"], a["_label"] = list(apps[key]), f"the app '{key}'"
             else:
-                hit = control.find_shortcut(key) if self.cfg.allow_start_menu_apps else None
+                hit = self.platform.apps.find_shortcut(key) if self.cfg.allow_start_menu_apps else None
                 if hit is None:
                     raise ToolError(f"I can't find an app called '{a['name']}'")
-                a["_target"], a["_label"] = hit[1], f"'{hit[0]}' (Start menu)"
+                a["_target"], a["_label"] = hit[1], f"'{hit[0]}' ({self.profile.app_menu})"
             a["name"] = key
-            from ..desktop import elevation
-
-            if elevation.needs_admin(a["_target"]) or str(a["_target"]) in self._admin_seen:
+            if self.platform.apps.needs_admin(a["_target"]) or str(a["_target"]) in self._admin_seen:
                 a["_admin"] = True
                 a["_confirm"] = "hard"          # no ALWAYS for admin things
                 a["_force_confirm"] = True      # ...and asked even in auto mode
         elif name in ("window_action", "close_app"):
-            from ..desktop import control
-
             target = str(a["target"]).strip()
-            wins = control.find_windows(target, control.list_app_windows(self.hooks.own_pid))
+            wins = find_windows(target, self.platform.windows.app_windows(self.hooks.own_pid),
+                                self.profile.window_alias_map())
             if not wins:
                 raise ToolError(f"no open window matches '{target}'")
             if name == "close_app":
@@ -423,20 +429,16 @@ class ToolBox:
             except AgentError as exc:
                 raise ToolError(str(exc)) from None
         elif name == "force_end":
-            from ..desktop import control
-
             try:
-                a["_plan"] = control.plan_force_end(str(a["target"]), self.hooks.own_pid)
+                a["_plan"] = self.platform.processes.plan_force_end(str(a["target"]), self.hooks.own_pid)
             except ValueError as exc:
                 raise ToolError(str(exc)) from None
         elif name == "run_as_admin":
-            from ..desktop import control
-
             key = str(a["name"]).strip().lower()
             if key in self.cfg.apps and not re.match(r"^[a-z][a-z0-9+.-]*:", self.cfg.apps[key][0], re.I):
                 a["_target"], a["_label"] = self.cfg.apps[key][0], f"'{key}'"
             else:
-                hit = control.find_shortcut(key)
+                hit = self.platform.apps.find_shortcut(key)
                 if hit is None:
                     raise ToolError(f"I can't find an app called '{a['name']}'")
                 if isinstance(hit[1], str) and hit[1].startswith("shell:"):
@@ -448,18 +450,14 @@ class ToolBox:
                 raise ToolError("empty search")
             a["query"] = q[:300]
         elif name == "open_settings":
-            from ..desktop import control
-
             page = str(a["page"]).strip().lower()
-            if page not in control.SETTINGS_PAGES:
+            if page not in SETTINGS_PAGES:
                 raise ToolError(f"unknown settings page '{page}'")
             a["page"] = page
         elif name == "media_control":
-            from ..desktop import control
-
             act = str(a["action"]).strip().lower().replace("/", "_").replace(" ", "_")
             act = {"play": "play_pause", "pause": "play_pause", "prev": "previous", "skip": "next"}.get(act, act)
-            if act not in control.MEDIA_KEYS:
+            if act not in MEDIA_ACTIONS:
                 raise ToolError(f"unknown media action '{act}'")
             a["action"] = act
         elif name == "copy_to_clipboard":
@@ -526,11 +524,11 @@ class ToolBox:
         if not text:
             raise ToolError("no file path given")
         parts = re.split(r"[\\/]", text, maxsplit=1)
-        alias = paths.known_folder(parts[0].rstrip(":")) if len(parts) == 2 and not re.match(r"^[a-zA-Z]:", text) \
-            and not text.startswith("\\\\") else None
+        alias = paths.known_folder(parts[0].rstrip(":"), self.folders) \
+            if len(parts) == 2 and not re.match(r"^[a-zA-Z]:", text) and not text.startswith("\\\\") else None
         p = alias / parts[1] if alias is not None else Path(os.path.expandvars(text)).expanduser()
         if not p.is_absolute():
-            p = (paths.known_folder("documents") or Path.home()) / p
+            p = (paths.known_folder("documents", self.folders) or Path.home()) / p
         p = p.resolve()
         if not any(p == r or r in p.parents for r in self._allowed_roots()):
             raise ToolError(f"{p} is outside the folders I'm allowed to touch ({', '.join(self.cfg.allowed_roots)})")
@@ -587,20 +585,12 @@ class ToolBox:
             p = self._resolve_file(a["path"], True)
             app = str(a.get("app") or "").lower().replace(" ", "")
             if app not in ("notepad", "vscode", "code"):
-                app = "vscode" if p.suffix.lower() in CODE_EXT and self._vscode_exe() else "notepad"
+                app = "vscode" if p.suffix.lower() in CODE_EXT and self._editor("vscode") else "notepad"
             a["_path"], a["app"] = p, "vscode" if app == "code" else app
 
-    @staticmethod
-    def _vscode_exe() -> str | None:
-        from ..desktop import control, elevation
-
-        hit = control.find_shortcut("visual studio code")
-        if hit is not None and str(hit[1]).lower().endswith(".lnk"):
-            exe, _runas = elevation.lnk_target(hit[1])
-            if exe.lower().endswith("code.exe") and os.path.isfile(exe):
-                return exe
-        guess = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe")
-        return guess if os.path.isfile(guess) else None
+    def _editor(self, app: str) -> list[str] | None:
+        """The command that opens a file in "vscode" or "notepad" (the file goes last); None if not installed."""
+        return self.platform.apps.editor_command(app)
 
     def _local_model(self) -> bool:
         host = (urlparse(self.cfg.ollama_url).hostname or "").lower()
@@ -631,35 +621,53 @@ class ToolBox:
             raise ToolError(f"{key} must be a number") from None
         return max(lo, min(hi, v)) if v == v else default
 
-    @staticmethod
-    def _held(a: dict[str, Any]) -> list[int]:
+    def _shortcuts(self, combos: list[tuple[str, Any]]) -> tuple[set[str], frozenset[str], frozenset[str]]:
+        """press_keys' safety check: the shortcuts the parsed combos press, and the profile's closing and system
+        shortcuts, read alike.  With the names the keyboard input gives for the keys it will press
+        (``InputPort.key_names``, Windows: any spelling of a shortcut, as pressed); else the profile reads the
+        combo texts (``Profile.combo_names``, macOS)."""
+        inp, p = self.platform.input, self.profile
+        named = [inp.key_names(keys) for _, keys in combos]
+        if any(n is None for n in named):
+            return (set().union(*(p.combo_names(c.replace("control", "ctrl").replace("windows", "win"))
+                                  for c, _ in combos)), p.closing_keys, p.system_keys)
+
+        def listed(shortcuts: frozenset[str]) -> frozenset[str]:
+            out = set()
+            for s in shortcuts:
+                try:
+                    out.add(p.chord(inp.key_names(inp.parse_combo(s)) or [s]))
+                except ValueError:
+                    out.add(s)
+            return frozenset(out)
+        return set().union(*(p.chords(n) for n in named if n)), listed(p.closing_keys), listed(p.system_keys)
+
+    def _held(self, a: dict[str, Any]) -> list[str]:
         """Keys held down during a mouse action (ctrl-click, shift-drag...)."""
+        aliases = self.profile.key_alias_map()     # (empty on Windows)
         raw = str(a.get("keys") or "").strip().lower()
         if raw in ("", "none", "no", "nothing"):
             return []
-        out: list[int] = []
+        out: list[str] = []
         for part in re.split(r"[\s+,]+", raw):
             if not part:
                 continue
-            vk = HELD_KEYS.get(part)
-            if vk is None:
+            key = HELD_KEYS.get(aliases.get(part, part))
+            if key is None:
                 raise ToolError("keys: only ctrl, shift, alt and win can be held with the mouse "
                                 "(to hold other keys use press_keys with hold)")
-            if vk not in out:
-                out.append(vk)
+            if key not in out:
+                out.append(key)
         return out
 
     @staticmethod
-    def _held_note(keys: list[int]) -> str:
-        names = {0x11: "ctrl", 0x10: "shift", 0x12: "alt", 0x5B: "win"}
-        return " holding " + "+".join(names[k] for k in keys) if keys else ""
+    def _held_note(keys: list[str]) -> str:
+        return " holding " + "+".join(keys) if keys else ""
 
     def _spot_arg(self, a: dict[str, Any], prefix: str, verb: str,
                   required: bool = True) -> tuple[tuple, int, str] | None:
         """``{prefix}element`` or ``{prefix}x``/``{prefix}y`` -> (ref for the agent, the window there, a
         description).  The window is the one at that spot now when the screenshot was of the whole screen."""
-        from ..desktop import inputs, win32
-
         ag = self.agent
         eid = self._element_arg(a, prefix + "element")
         if eid is not None:
@@ -684,8 +692,8 @@ class ToolBox:
             raise ToolError(str(exc).replace("x/y", f"{prefix}x/{prefix}y")) from None
         hwnd = ag.shot.hwnd
         if not hwnd:
-            at = inputs.window_at(px, py)
-            window = at if at and win32.window_pid(at) != self.hooks.own_pid else 0
+            at = self.platform.windows.window_at(px, py)
+            window = at if at and self.platform.windows.pid(at) != self.hooks.own_pid else 0
             return ("xy", x, y), window, f"{int(x)},{int(y)} on the screen"
         return ("xy", x, y), hwnd, f"{int(x)},{int(y)} in {ag.describe_hwnd(hwnd)}"
 
@@ -723,8 +731,7 @@ class ToolBox:
         return pts
 
     def _prepare_watch(self, a: dict[str, Any]) -> None:
-        from ..desktop import control, win32
-        from .agent import SENSITIVITY, control_monitor
+        from .agent import SENSITIVITY
 
         ag = self.agent
         until = str(a.get("until") or "change").strip().lower()
@@ -744,20 +751,20 @@ class ToolBox:
         hwnd, screen = 0, None
         if target.lower() in ("screen", "the screen", "whole screen", "desktop", "monitor"):
             if shot is not None and not shot.hwnd:
-                screen = control_monitor(shot.origin[0] + 4, shot.origin[1] + 4)
+                screen = ag.control_monitor(shot.origin[0] + 4, shot.origin[1] + 4)
         elif target:
             self._target(a)
             hwnd = a["_hwnd"]
-        elif shot is not None and (not shot.hwnd or win32.user32.IsWindow(shot.hwnd)):
+        elif shot is not None and (not shot.hwnd or self.platform.windows.exists(shot.hwnd)):
             hwnd = shot.hwnd
             if not hwnd:
-                screen = control_monitor(shot.origin[0] + 4, shot.origin[1] + 4)
+                screen = ag.control_monitor(shot.origin[0] + 4, shot.origin[1] + 4)
         else:
-            wins = [w for w in control.list_app_windows(self.hooks.own_pid) if not w.minimized]
-            if wins and (r := win32.frame_bounds(wins[0].hwnd)):
-                screen = control_monitor((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+            wins = [w for w in self.platform.windows.app_windows(self.hooks.own_pid) if not w.minimized]
+            if wins and (r := self.platform.windows.frame_bounds(wins[0].hwnd)):
+                screen = ag.control_monitor((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
         if not hwnd and screen is None:
-            screen = control_monitor(*win32.cursor_pos())
+            screen = ag.control_monitor(*self.platform.input.cursor_pos())
         if until in ("text", "gone") and not hwnd:
             raise ToolError(f"until='{until}' needs a window to read (target)")
         area = None
@@ -795,12 +802,10 @@ class ToolBox:
             else:
                 a["_hwnd"], a["_label"] = 0, "your screen"
         elif name == "click":
-            from ..desktop.inputs import BUTTONS
-
             button = str(a.get("button") or "left").strip().lower()
             button = {"primary": "left", "secondary": "right", "wheel": "middle", "x1": "back", "x2": "forward",
                       "mouse4": "back", "mouse5": "forward"}.get(button, button)
-            if button not in BUTTONS:
+            if button not in MOUSE_BUTTONS:
                 raise ToolError("button must be left, right, middle, back or forward")
             count = int(self._num(a, "clicks", 1, 1, 3))
             if str(a.get("double")).lower() in ("true", "1", "yes"):
@@ -897,8 +902,6 @@ class ToolBox:
             if ag.is_command_line(a["_hwnd"]):
                 a["_force_confirm"] = True
         elif name == "press_keys":
-            from ..desktop import inputs
-
             raw = str(a["keys"]).strip()
             parts = [p for p in re.split(r"[\s,;]+", re.sub(r"\s*\+\s*", "+", raw)) if p]
             if not parts or len(parts) > 20:
@@ -906,7 +909,7 @@ class ToolBox:
             combos = []
             for p in parts:
                 try:
-                    combos.append((p.lower(), inputs.parse_combo(p)))
+                    combos.append((p.lower(), self.platform.input.parse_combo(p)))
                 except ValueError as exc:
                     raise ToolError(str(exc)) from None
             a["_combos"], a["_keys"] = combos, " ".join(c[0] for c in combos)
@@ -914,10 +917,10 @@ class ToolBox:
             a["_hold"] = min(hold, 60.0 / len(combos))
             a["_held"] = f" (held {a['_hold']:g} s)" if a["_hold"] >= 0.1 else ""
             self._target(a)
-            names = {c[0].replace("control", "ctrl").replace("windows", "win") for c in combos}
-            if names & CLOSING_KEYS:
+            names, closing, system = self._shortcuts(combos)
+            if names & closing:
                 a["_confirm"] = "hard"
-            if names & SYSTEM_KEYS or ag.is_command_line(a["_hwnd"]):
+            if names & system or ag.is_command_line(a["_hwnd"]):
                 a["_force_confirm"] = True
         elif name == "scroll":
             d = str(a["direction"]).strip().lower()
@@ -948,7 +951,6 @@ class ToolBox:
             a["seconds"] = max(0.5, min(10.0, secs))
 
     def _prepare_wait(self, a: dict[str, Any]) -> None:  # noqa: C901 - one branch per event
-        from ..desktop.notifications import friendly
         from .watch import DEFAULT_MINUTES, KINDS, MAX_MINUTES, Watch
 
         if self.hooks.watches is None:
@@ -1031,16 +1033,16 @@ class ToolBox:
         """Like file paths elsewhere ('downloads', 'downloads/x.pdf', full paths), but the file
         may not exist yet and may be any type (it is only looked at, never opened)."""
         text = str(raw).strip().strip('"').strip("'").rstrip("\\/")
-        alias = paths.known_folder(text)
+        alias = paths.known_folder(text, self.folders)
         if alias is not None:
             p = alias
         else:
             parts = re.split(r"[\\/]", text, maxsplit=1)
-            alias = paths.known_folder(parts[0].rstrip(":")) if len(parts) == 2 and not re.match(r"^[a-zA-Z]:", text) \
-                and not text.startswith("\\\\") else None
+            alias = paths.known_folder(parts[0].rstrip(":"), self.folders) \
+                if len(parts) == 2 and not re.match(r"^[a-zA-Z]:", text) and not text.startswith("\\\\") else None
             p = alias / parts[1] if alias is not None else Path(os.path.expandvars(text)).expanduser()
             if not p.is_absolute():
-                p = (paths.known_folder("documents") or Path.home()) / p
+                p = (paths.known_folder("documents", self.folders) or Path.home()) / p
         p = p.resolve()
         if not any(p == r or r in p.parents for r in self._allowed_roots()):
             raise ToolError(f"{p} is outside the folders I'm allowed to look at ({', '.join(self.cfg.allowed_roots)})")
@@ -1049,17 +1051,17 @@ class ToolBox:
     def _allowed_roots(self) -> list[Path]:
         roots = []
         for alias in self.cfg.allowed_roots:
-            p = paths.known_folder(alias)
+            p = paths.known_folder(alias, self.folders)
             if p is not None:
                 roots.append(p.resolve())
         return roots
 
     def _resolve_dir(self, folder: str, must_exist: bool) -> Path:
         folder = folder.strip().strip('"')
-        alias = paths.known_folder(folder)
+        alias = paths.known_folder(folder, self.folders)
         p = alias if alias is not None else Path(os.path.expandvars(folder)).expanduser()
         if not p.is_absolute():
-            p = (paths.known_folder("documents") or Path.home()) / p
+            p = (paths.known_folder("documents", self.folders) or Path.home()) / p
         p = p.resolve()
         if not any(p == r or r in p.parents for r in self._allowed_roots()):
             raise ToolError(f"{p} is outside the folders I'm allowed to touch "
@@ -1176,15 +1178,16 @@ class ToolBox:
     def _open_file(self, a: dict[str, Any]) -> str:
         p: Path = a["_path"]
         before = {w.hwnd for w in self.agent.windows()}
+        cmd = self._editor(a["app"])
         if a["app"] == "vscode":
-            exe = self._vscode_exe()
-            if exe is None:
+            if cmd is None:
                 raise ToolError("VS Code isn't installed - try notepad")
-            subprocess.Popen([exe, str(p)], close_fds=True)
             key = "code"
         else:
-            subprocess.Popen(["notepad.exe", str(p)], close_fds=True)
+            if cmd is None:
+                raise ToolError("there's no text editor I can open here")
             key = "notepad"
+        subprocess.Popen(cmd + [str(p)], close_fds=True)
         return f"Opened {p.name} in {a['app']}." + self.agent.wait_for_window(before, key)
 
     def _wait_for(self, a: dict[str, Any]) -> ToolOutput:
@@ -1256,14 +1259,14 @@ class ToolBox:
         before = {w.hwnd for w in self.agent.windows()}
         target = a["_target"]
         if not isinstance(target, list):  # Start-menu shortcut or Store app (shell:AppsFolder\\AppID)
-            os.startfile(str(target))     # (needs-admin apps were confirmed by the user: Windows shows UAC)
+            self.platform.apps.open(str(target))     # (needs-admin apps were confirmed by the user: Windows shows UAC)
             msg = f"Opened {a['_label']}."
         else:
             first = target[0]
             if re.match(r"^[a-z][a-z0-9+.-]*:", first, re.I) and not re.match(r"^[a-z]:\\", first, re.I):
-                os.startfile(first)  # protocol URI such as ms-settings: or https:
+                self.platform.apps.open(first)  # protocol URI such as ms-settings: or https:
             elif a.get("_admin"):
-                os.startfile(first, arguments=subprocess.list2cmdline(target[1:]))  # Windows shows its UAC prompt
+                self.platform.apps.open_elevated(first, target[1:])  # Windows shows its UAC prompt
             else:
                 try:
                     subprocess.Popen(target, shell=False, close_fds=True)
@@ -1278,63 +1281,46 @@ class ToolBox:
             msg += " Windows asks for admin rights now (UAC) - only the user can answer that."
         return msg + self.agent.wait_for_window(before, a["name"], timeout=20.0 if a.get("_admin") else 8.0)
 
-    @staticmethod
-    def _force_end(a: dict[str, Any]) -> str:
-        from ..desktop import control
-
+    def _force_end(self, a: dict[str, Any]) -> str:
         plan = a["_plan"]
         name = ", ".join(plan.exes[:3])
-        ended, denied = control.force_end(plan)
+        ended, denied = self.platform.processes.force_end(plan)
         a["_denied"] = denied   # the app asks the user before using admin rights for these
         msg = f"Force-ended {name}: {len(ended)} process{'es' if len(ended) != 1 else ''} stopped."
         if denied:
             msg += f" {len(denied)} process(es) can only be ended with admin rights."
-        left = control.alive(ended)
+        left = self.platform.processes.alive(ended)
         if left:
             msg += f" ({len(left)} still shutting down.)"
         return msg
 
-    @staticmethod
-    def force_end_admin(denied: list[int]) -> str:
+    def force_end_admin(self, denied: list[int]) -> str:
         """Second step of /force end, only after the user said yes to using admin rights."""
-        from ..desktop import control
-
-        ok, why = control.force_end_elevated(denied)
-        still = control.alive(denied)
+        ok, why = self.platform.processes.force_end_elevated(denied)
+        still = self.platform.processes.alive(denied)
         if ok and not still:
             return f"With admin rights: the remaining {len(denied)} process(es) are gone too."
         if ok:
             return f"{len(still)} process(es) are still running even with admin rights."
         return f"{len(denied)} process(es) need admin rights, but {why}."
 
-    @staticmethod
-    def _run_as_admin(a: dict[str, Any]) -> str:
-        from ..desktop import control
-
-        ok, why = control.run_as_admin(a["_target"])
+    def _run_as_admin(self, a: dict[str, Any]) -> str:
+        ok, why = self.platform.apps.run_as_admin(a["_target"])
         return f"Started {a['_label']} as administrator." if ok else f"Couldn't start {a['_label']} as admin: {why}."
 
     def _list_windows(self, _a: dict[str, Any]) -> str:
-        from ..desktop import control
-
-        wins = control.list_app_windows(self.hooks.own_pid)
+        wins = self.platform.windows.app_windows(self.hooks.own_pid)
         if not wins:
             return "No app windows are open."
         return "Open windows: " + " | ".join(w.label() for w in wins[:25])
 
-    @staticmethod
-    def _window_action(a: dict[str, Any]) -> str:
-        from ..desktop import control
-
-        control.window_action(a["_win"], a["action"])
+    def _window_action(self, a: dict[str, Any]) -> str:
+        self.platform.windows.window_action(a["_win"], a["action"])
         past = {"focus": "Switched to", "minimize": "Minimized", "maximize": "Maximized", "restore": "Restored"}
         return f"{past[a['action']]} {a['_win'].label()}."
 
-    @staticmethod
-    def _close_app(a: dict[str, Any]) -> str:
-        from ..desktop import control
-
-        n = control.close_windows(a["_wins"])
+    def _close_app(self, a: dict[str, Any]) -> str:
+        n = self.platform.windows.close_windows(a["_wins"])
         return f"Asked {n} window(s) to close: " + "; ".join(w.label() for w in a["_wins"])
 
     def _search_web(self, a: dict[str, Any]) -> str:
@@ -1355,18 +1341,12 @@ class ToolBox:
         first = text.split("\n", 1)[0].removeprefix("Web page:").strip()
         return ToolOutput(text, display=f"🌐 Read {first or a['url']}")
 
-    @staticmethod
-    def _open_settings(a: dict[str, Any]) -> str:
-        from ..desktop import control
-
-        control.launch(control.SETTINGS_PAGES[a["page"]])
+    def _open_settings(self, a: dict[str, Any]) -> str:
+        self.platform.apps.open_settings(a["page"])
         return f"Opened the {a['page']} settings."
 
-    @staticmethod
-    def _media(a: dict[str, Any]) -> str:
-        from ..desktop import control
-
-        control.media_key(a["action"])
+    def _media(self, a: dict[str, Any]) -> str:
+        self.platform.system.media_key(a["action"])
         return f"Pressed media {a['action'].replace('_', '/')}."
 
     @staticmethod
@@ -1374,9 +1354,8 @@ class ToolBox:
         webbrowser.open(a["url"], new=2)
         return f"Opened {a['url']} in the browser."
 
-    @staticmethod
-    def _open_folder(a: dict[str, Any]) -> str:
-        os.startfile(str(a["_path"]))
+    def _open_folder(self, a: dict[str, Any]) -> str:
+        self.platform.apps.open(str(a["_path"]))
         return f"Opened folder {a['_path']}."
 
     @staticmethod
@@ -1395,24 +1374,15 @@ class ToolBox:
             fh.write(a["content"])
         return f"Created {target}."
 
-    @staticmethod
-    def _get_volume(_a: dict[str, Any]) -> str:
-        from ..desktop import volume
-
-        level, muted = volume.get_volume()
+    def _get_volume(self, _a: dict[str, Any]) -> str:
+        level, muted = self.platform.system.get_volume()
         return f"Volume is {level}%{' (muted)' if muted else ''}."
 
-    @staticmethod
-    def _set_volume(a: dict[str, Any]) -> str:
-        from ..desktop import volume
+    def _set_volume(self, a: dict[str, Any]) -> str:
+        return f"Volume set to {self.platform.system.set_volume(a['level'])}%."
 
-        return f"Volume set to {volume.set_volume(a['level'])}%."
-
-    @staticmethod
-    def _mute(a: dict[str, Any]) -> str:
-        from ..desktop import volume
-
-        volume.set_mute(a["muted"])
+    def _mute(self, a: dict[str, Any]) -> str:
+        self.platform.system.set_mute(a["muted"])
         return "Sound muted." if a["muted"] else "Sound unmuted."
 
     def _set_timer(self, a: dict[str, Any]) -> str:

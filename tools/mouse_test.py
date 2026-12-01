@@ -40,7 +40,7 @@ def near(p: dict, xy: tuple[int, int], tol: int = 4) -> bool:
 def main() -> int:  # noqa: C901 - a linear test script
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import inputs, system, win32
+    from pixelcat.adapters.windows import inputs, system, win32
     from pixelcat.logsetup import setup_logging
 
     if system.session_locked():
@@ -49,6 +49,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     setup_logging(False)
     win32.set_dpi_awareness()
     app = QApplication(sys.argv[:1])          # screenshots and their marks need it
+    from pixelcat.bootstrap import build_platform
     from pixelcat.llm.tools import AppHooks, ToolBox, ToolError
     from pixelcat.settings import load_config
 
@@ -67,7 +68,8 @@ def main() -> int:  # noqa: C901 - a linear test script
         cmd("report")
         return json.loads(helper.stdout.readline())
 
-    tb = ToolBox(load_config(), AppHooks(lambda a: "", lambda s, label: "", lambda: "", lambda t: "", os.getpid()))
+    tb = ToolBox(load_config(), AppHooks(lambda a: "", lambda s, label: "", lambda: "", lambda t: "", os.getpid()),
+                 platform=build_platform())
     ag = tb.agent
     start_cursor = win32.cursor_pos()
 

@@ -1,0 +1,113 @@
+name: Release (macOS)
+
+# Push a tag v<__version__> to build, sign and publish the Apple Silicon dmg + the signed update feed.
+# Run by hand (workflow_dispatch) for a dry run: everything except the upload to a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: build, sign and publish
+    runs-on: macos-latest   # Apple Silicon
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Check the tag, the version and the keys
+        env:
+          HAVE_SIGNING_KEY: ${{ secrets.PIXELCAT_RELEASE_SIGNING_KEY != '' }}   # (only whether it is set, never the key)
+        run: |
+          VERSION="$(python -c 'import pixelcat; print(pixelcat.__version__)')"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match pixelcat.__version__ (v${VERSION})"; exit 1
+          fi
+          python - <<'PY'
+          import sys
+          from pixelcat.updates import keys
+          if not keys.RELEASE_PUBLIC_KEY:
+              sys.exit("::error::RELEASE_PUBLIC_KEY in pixelcat/updates/keys.py is not set (run tools/release/make_keys.py)")
+          if keys.RELEASE_PUBLIC_KEY == keys.TEST_PUBLIC_KEY:
+              sys.exit("::error::RELEASE_PUBLIC_KEY equals the throwaway TEST_PUBLIC_KEY")
+          print("release public key:", keys.RELEASE_PUBLIC_KEY)
+          PY
+          if [ "${HAVE_SIGNING_KEY}" != "true" ]; then
+            echo "::error::secret PIXELCAT_RELEASE_SIGNING_KEY is empty (gh secret set PIXELCAT_RELEASE_SIGNING_KEY < ~/.pixelcat/release-signing-key.pem)"; exit 1
+          fi
+
+      - name: Build the app and the dmg
+        run: python build_mac.py --release
+
+      - name: Check the built version
+        run: |
+          BUILT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'dist/Pixel Cat.app/Contents/Info.plist')"
+          if [ "${BUILT}" != "${VERSION}" ]; then
+            echo "::error::built CFBundleShortVersionString ${BUILT} != ${VERSION}"; exit 1
+          fi
+          test -f "dist/PixelCat-${VERSION}-arm64.dmg"
+
+      - name: Sign the dmg and the feed
+        env:
+          PIXELCAT_RELEASE_SIGNING_KEY: ${{ secrets.PIXELCAT_RELEASE_SIGNING_KEY }}   # only the signing steps see it
+        run: |
+          DMG="dist/PixelCat-${VERSION}-arm64.dmg"
+          git fetch --force --tags origin
+          NOTES=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}")"
+          fi
+          if [ -z "$(echo "${NOTES}" | tr -d '[:space:]')" ]; then NOTES="Pixel Cat ${VERSION}"; fi
+          printf '%s\n' "${NOTES}" > dist/release-notes.md
+          python tools/release/sign.py "${DMG}"
+          python tools/release/make_feed.py --version "${VERSION}" --dmg "${DMG}" --out dist/feed.json \
+            --notes="${NOTES}" --repo "${GITHUB_REPOSITORY}"
+          python tools/release/sign.py dist/feed.json
+
+      - name: Verify with the committed public key
+        run: |
+          PUB="$(python -c 'from pixelcat.updates import keys; print(keys.RELEASE_PUBLIC_KEY)')"
+          python tools/release/verify.py --public-key "${PUB}" --feed dist/feed.json \
+            --dmg "dist/PixelCat-${VERSION}-arm64.dmg"
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILES=("dist/PixelCat-${VERSION}-arm64.dmg" "dist/PixelCat-${VERSION}-arm64.dmg.sig" dist/feed.json dist/feed.json.sig)
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${FILES[@]}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${FILES[@]}" --verify-tag \
+              --title "Pixel Cat ${VERSION}" --notes-file dist/release-notes.md
+          fi
+
+      - name: Keep the files of a dry run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run
+          retention-days: 3
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sig
+            dist/feed.json
+            dist/feed.json.sig

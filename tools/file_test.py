@@ -33,7 +33,7 @@ def check(name: str, ok: bool, info: str = "") -> None:
 def main() -> int:  # noqa: C901 - a linear test script
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import win32
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
 
     setup_logging(False)
@@ -42,6 +42,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     app.setQuitOnLastWindowClosed(False)
     from pixelcat import paths
     from pixelcat.app import PixelCatApp
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.llm.agent import ToolOutput
     from pixelcat.llm.tools import ToolError
     from pixelcat.persistence import SavedState
@@ -49,9 +50,10 @@ def main() -> int:  # noqa: C901 - a linear test script
 
     shutil.rmtree(DIR, ignore_errors=True)
     DIR.mkdir(parents=True)
-    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
-    tb = pet.toolbox
+    tb = pet.session.toolbox
 
     def run(name: str, **args):  # type: ignore[no-untyped-def]
         spec, a = tb.prepare(name, args)
@@ -115,7 +117,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     spec, a = tb.prepare("read_file", {"path": "desktop/does-not-matter.txt"}) if False else (None, None)
     from pixelcat.paths import known_folder
     p = tb._resolve_file("desktop/x.txt", False)
-    check("'desktop/...' means the user's real Desktop", p.parent == known_folder("desktop").resolve(), str(p))
+    check("'desktop/...' means the user's real Desktop", p.parent == known_folder("desktop", pet.platform.folders).resolve(), str(p))
 
     if "--chat" in sys.argv:
         chat_part(pet, app)
@@ -129,23 +131,23 @@ def main() -> int:  # noqa: C901 - a linear test script
 def chat_part(pet, app) -> None:  # type: ignore[no-untyped-def]
     js = DIR / "sort.js"
     js.write_text(BUGGY)
-    pet.open_chat()
-    chat = pet.chat
+    pet.chat_ui.open_chat()
+    chat = pet.chat_ui.chat
     calls: list[str] = []
-    real_run = pet.toolbox.run
-    pet.toolbox.run = lambda spec, a: (calls.append(spec.name), real_run(spec, a))[1]  # type: ignore[method-assign]
+    real_run = pet.session.toolbox.run
+    pet.session.toolbox.run = lambda spec, a: (calls.append(spec.name), real_run(spec, a))[1]  # type: ignore[method-assign]
 
     def converse(msg: str, timeout: float = 600) -> str:
         n0 = len(chat.msgs)
         t0 = time.time()
-        pet._on_user_message(msg)
+        pet.session.on_user_message(msg)
         end = time.time() + timeout
         while time.time() < end:
             app.processEvents()
             if chat._confirm_cb is not None:
                 text = chat.confirm_label.text()
                 chat._answer("yes" if "filetest" in text or "sort.js" in text or "groceries" in text else "no")
-            if not pet._task_active and pet.worker is None and pet._tool_thread is None:
+            if not pet.session.task_active and pet.session.worker is None and pet.session._tool_thread is None:
                 break
             time.sleep(0.02)
         reply = [m.text for m in chat.msgs[n0:] if m.role == "cat"]
@@ -160,7 +162,7 @@ def chat_part(pet, app) -> None:  # type: ignore[no-untyped-def]
     check("AI fixed the bug in the file with the file tools", "sort();" in text and "sort(;" not in text
           and text.startswith("const array = [1, 3, 7, 4, 6, 8, 10, 9, 2, 5]\n") and "edit_file" in calls)
     calls.clear()
-    pet.new_chat()
+    pet.session.new_chat()
     converse(f"Create a file called groceries.txt in {REL} with a shopping list of 5 items.")
     g = DIR / "groceries.txt"
     lines = [ln for ln in g.read_text(encoding="utf-8").splitlines() if ln.strip()] if g.exists() else []

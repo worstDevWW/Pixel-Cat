@@ -25,7 +25,7 @@ from PySide6.QtCore import QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat.desktop import win32  # noqa: E402
+from pixelcat.adapters.windows import win32  # noqa: E402
 from pixelcat.logsetup import setup_logging  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -58,9 +58,9 @@ def main() -> int:  # noqa: C901 - a linear test script
     win32.set_dpi_awareness()
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
-    import pixelcat.app as appmod
     from pixelcat import progress
     from pixelcat.app import PixelCatApp
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.engine.states import S
     from pixelcat.games import ORDER
     from pixelcat.persistence import SavedState
@@ -69,7 +69,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     saved = SavedState(autostart_asked=True)
     saved.xp = progress.xp_to_reach(progress.MAX_STAGE)          # everything unlocked
     saved.tutorials_seen = [k for k in ORDER if k != "laser"]
-    pet = PixelCatApp(app, load_config(), saved, selftest=0)
+    pet = PixelCatApp(app, load_config(), saved, selftest=0, platform=build_platform(), providers=build_providers())
     pet.save = lambda: None                     # never touch the real state.json
     pet.start()
     brain, host = pet.brain, pet.host
@@ -81,12 +81,12 @@ def main() -> int:  # noqa: C901 - a linear test script
     own = os.getpid()
     stolen: list[str] = []
     ticks: list[float] = []
-    real_tick = pet._tick
+    real_tick = pet.world.tick
 
     def timed_tick() -> None:
         t0 = time.perf_counter()
         real_tick()
-        if pet.mini is not None:
+        if pet.game_state.mini is not None:
             ticks.append(time.perf_counter() - t0)
     pet.tick_timer.timeout.disconnect()
     pet.tick_timer.timeout.connect(timed_tick)
@@ -152,23 +152,23 @@ def main() -> int:  # noqa: C901 - a linear test script
         return brain.smap.floor_at(brain.x).y
 
     def finish_game(key: str) -> None:
-        game = pet.mini
+        game = pet.game_state.mini
         wins = [w for w in windows_of(game) if w is not None]
         xp0 = saved.xp
         host.hud.close_requested.emit()            # the HUD's X
         pump(0.6)
-        check(f"{key}: the HUD's X stops it; all its windows go away", pet.mini is None and not game.active
+        check(f"{key}: the HUD's X stops it; all its windows go away", pet.game_state.mini is None and not game.active
               and not host.sprites and not host.props and not any(w.isVisible() for w in wins)
               and not host.hud.isVisible())
         ex = win32.get_exstyle(pet.overlay.hwnd())
         check(f"{key}: the cat is back to normal and on top again", brain.state != S.GAME and brain.mode != "fixed"
               and brain.game is pet.game and pet.overlay.raise_on_move and bool(ex & win32.WS_EX_TOPMOST))
-        pops = [p for p in pet._popups if p.isVisible()]
+        pops = [p for p in pet.popups.open if p.isVisible()]
         if game.t >= 8 and pops:
             ex = win32.get_exstyle(int(pops[-1].winId()))
             check(f"{key}: a result window with the XP (it doesn't take the focus)", saved.xp > xp0
                   and bool(ex & win32.WS_EX_NOACTIVATE), f"+{saved.xp - xp0} XP")
-        for p in list(pet._popups):
+        for p in list(pet.popups.open):
             p._finish(True)
         pump(0.3)
 
@@ -176,9 +176,10 @@ def main() -> int:  # noqa: C901 - a linear test script
     # ---------------------------------------------------------------- the first-time explanation
     pet._on_menu("game:laser")
     pump(0.5)
-    pops = [p for p in pet._popups if p.isVisible()]
+    pops = [p for p in pet.popups.open if p.isVisible()]
     ex = win32.get_exstyle(int(pops[0].winId())) if pops else 0
-    check("first time: the explanation window shows (and doesn't take the focus)", bool(pops) and pet.mini is None
+    check("first time: the explanation window shows (and doesn't take the focus)",
+          bool(pops) and pet.game_state.mini is None
           and bool(ex & win32.WS_EX_NOACTIVATE) and pops[0].title == "Laser pointer")
     if pops:
         pet.overlay.grab()  # (nothing saved - just exercising paint)
@@ -186,12 +187,11 @@ def main() -> int:  # noqa: C901 - a linear test script
         pops[0].ok.click()
     pump(0.5)
     # ---------------------------------------------------------------- laser, with no windows at all
-    real_enum = appmod.enumerate_windows
-    pet.stop_minigame()
-    appmod.enumerate_windows = lambda pid, include=frozenset(): []   # type: ignore[assignment]
-    pet._refresh_windows()
-    pet._begin_game("laser")
-    g = pet.mini
+    pet.minigames.stop_minigame()
+    pet.platform.windows.top_level = lambda pid, include=frozenset(): []   # type: ignore[method-assign]
+    pet.world.refresh_windows()
+    pet.minigames._begin_game("laser")
+    g = pet.game_state.mini
     props = list(host.props)
     pids = {p.hwnd for p in props}
     check("laser with no windows: temporary furniture appears (real windows the cat can stand on)",
@@ -210,20 +210,20 @@ def main() -> int:  # noqa: C901 - a linear test script
     check("laser: the dot follows the pointer", abs(mid[0] - fake[0][0]) <= 6 and abs(mid[1] - fake[0][1]) <= 6,
           f"dot {mid} pointer {fake[0]}")
     check("laser: the cat pounces on the dot", pounced, f"{g.pounces} pounces")
-    pet._set_hidden(True)
+    pet.world._set_hidden(True)
     check("a fullscreen app hides the game's windows", not any(w.isVisible() for w in windows_of(g))
           and not host.hud.isVisible())
-    pet._set_hidden(False)
+    pet.world._set_hidden(False)
     pump(0.4)
     check("...and they come back afterwards", all(w.isVisible() for w in windows_of(g)) and host.hud.isVisible())
     finish_game("laser")
     check("laser: the temporary furniture is gone from the cat's world too",
           not any(s.hwnd in pids for s in brain.smap.tops))
-    appmod.enumerate_windows = real_enum        # type: ignore[assignment]
-    pet._refresh_windows()
+    del pet.platform.windows.top_level          # (the real one again)
+    pet.world.refresh_windows()
     # ---------------------------------------------------------------- treat toss
     pet._on_menu("game:treats")
-    g = pet.mini
+    g = pet.game_state.mini
     pump(1.0)
     check("treats: the jar appears", g is not None and styles_ok([g.jar.win]))
     fake[0] = opaque_point(g.jar.win)
@@ -241,7 +241,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     finish_game("treats")
     # ---------------------------------------------------------------- knock it off
     pet._on_menu("game:knock")
-    g = pet.mini
+    g = pet.game_state.mini
     falls = pump(30, lambda: any(th.state == "fall" for th in g.things),
                  lambda: setattr(g, "speed", 2.5))
     check("knock: the cat pushes something off a window", falls, f"things {len(g.things)}")
@@ -257,7 +257,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     finish_game("knock")
     # ---------------------------------------------------------------- mouse hunt
     pet._on_menu("game:mice")
-    g = pet.mini
+    g = pet.game_state.mini
     spawned = pump(6, lambda: any(m.sprite.x and not m.gone for m in g.mice))
     if spawned:
         m = g.mice[0]
@@ -268,7 +268,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     finish_game("mice")
     # ---------------------------------------------------------------- fishing
     pet._on_menu("game:fishing")
-    g = pet.mini
+    g = pet.game_state.mini
     bite = pump(25, lambda: g.phase == "bite")
     if bite:
         click(g.pond.win)
@@ -278,7 +278,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     finish_game("fishing")
     # ---------------------------------------------------------------- hide and seek
     pet._on_menu("game:hide")
-    g = pet.mini
+    g = pet.game_state.mini
     hidden = pump(15, lambda: g.phase == "hidden")
     under = host.cat_under
     real_spot = bool(g.spot and g.spot["real"])
@@ -286,11 +286,11 @@ def main() -> int:  # noqa: C901 - a linear test script
     check("hide: the cat hides behind something (behind a real window it is no longer topmost)",
           hidden and under is not None and (not real_spot or not ex & win32.WS_EX_TOPMOST),
           f"behind {'a window' if real_spot else 'furniture'}")
-    pet._keep_on_top()
+    pet.world.keep_on_top()
     ex2 = win32.get_exstyle(pet.overlay.hwnd())
     check("hide: keeping the cat on top doesn't pull it out of its hiding place",
           not real_spot or not ex2 & win32.WS_EX_TOPMOST)
-    pet._on_cat_click()
+    pet.world.on_cat_click()
     check("hide: clicking the cat finds it", len(g.times) == 1, str(g.times))
     pump(1)
     finish_game("hide")
@@ -298,7 +298,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     # (another process's window, shown without taking the focus, in the middle of the cat's screen)
     import subprocess
 
-    mon = pet._cat_monitor()
+    mon = pet.world.cat_monitor()
     wx, wy = (mon.work[0] + mon.work[2]) // 2 - 300, (mon.work[1] + mon.work[3]) // 2 - 200
     helper = subprocess.Popen([sys.executable, "-c", HELPER, str(wx), str(wy)])
     HELPERS.append(helper)
@@ -306,12 +306,12 @@ def main() -> int:  # noqa: C901 - a linear test script
 
     def find_helper() -> bool:
         nonlocal hw
-        pet._refresh_windows()
-        hw = next((w.hwnd for w in pet._real_wins if w.title == "Pixel Cat hide test"), 0)
+        pet.world.refresh_windows()
+        hw = next((w.hwnd for w in pet.world._real_wins if w.title == "Pixel Cat hide test"), 0)
         return bool(hw)
     if pump(10, find_helper):
         pet._on_menu("game:hide")
-        g = pet.mini
+        g = pet.game_state.mini
         orig = g._spots
         g._spots = lambda: [sp for sp in orig() if sp["hwnd"] == hw] or orig()   # type: ignore[method-assign]
         hidden = pump(15, lambda: g.phase == "hidden")
@@ -327,11 +327,11 @@ def main() -> int:  # noqa: C901 - a linear test script
         check("hide behind a real window: the cat is under that window (not topmost any more)",
               hidden and host.cat_under == hw and not ex & win32.WS_EX_TOPMOST and below,
               f"topmost={bool(ex & win32.WS_EX_TOPMOST)} below={below}")
-        pet._keep_on_top()
+        pet.world.keep_on_top()
         pump(0.3)
         ex = win32.get_exstyle(pet.overlay.hwnd())
         check("...and stays there (keeping on top skips it)", not ex & win32.WS_EX_TOPMOST)
-        pet._on_cat_click()
+        pet.world.on_cat_click()
         pump(0.3)
         ex = win32.get_exstyle(pet.overlay.hwnd())
         check("found: the cat jumps out and is on top again", len(g.times) == 1 and bool(ex & win32.WS_EX_TOPMOST))
@@ -341,7 +341,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     helper.kill()
     # ---------------------------------------------------------------- box fort
     pet._on_menu("game:boxes")
-    g = pet.mini
+    g = pet.game_state.mini
     pump(2.5)
     check("boxes: boxes and the pile appear", g is not None and len(g.boxes) >= 2 and styles_ok(windows_of(g)))
     bx = g.boxes[0]

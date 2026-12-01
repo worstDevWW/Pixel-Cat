@@ -1,0 +1,153 @@
+"""Screen capture for the chat's "eyes" (GDI via ctypes; safe on any thread).
+
+While a screenshot is taken, the cat's own windows (the cat, its chat, menus)
+are marked "exclude from capture", so the model sees the apps underneath.  The
+mark is removed right after - the user's own screenshots still show the cat.
+Images go to the chat's model (the local one, or the online one the user picked).
+"""
+from __future__ import annotations
+
+import ctypes
+import time
+from contextlib import contextmanager
+from ctypes import wintypes
+from typing import Iterator
+
+from PySide6.QtGui import QImage
+
+from . import win32
+from ...imaging import draw_marks, fit, to_base64_png  # noqa: F401 - re-exported
+
+gdi32 = ctypes.windll.gdi32
+SRCCOPY = 0x00CC0020
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+win32.user32.GetDC.argtypes = [wintypes.HWND]
+win32.user32.GetDC.restype = wintypes.HDC
+win32.user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+win32.user32.ReleaseDC.restype = ctypes.c_int
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                            ctypes.POINTER(BITMAPINFOHEADER), wintypes.UINT]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+WDA_NONE, WDA_EXCLUDEFROMCAPTURE = 0x0, 0x11
+win32.user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+win32.user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+
+
+def own_windows(pid: int) -> list[int]:
+    found: list[int] = []
+
+    def _cb(h, _lp):  # type: ignore[no-untyped-def]
+        if win32.user32.IsWindowVisible(h) and win32.window_pid(h) == pid:
+            found.append(int(h))
+        return True
+
+    win32.user32.EnumWindows(win32.WNDENUMPROC(_cb), 0)
+    return found
+
+
+def grab_without(rect: tuple[int, int, int, int], pid: int) -> QImage:
+    """Like grab(), but with process ``pid``'s windows (the cat) left out."""
+    with excluding(pid):
+        return grab(rect)
+
+
+@contextmanager
+def excluding(pid: int) -> Iterator[None]:
+    """While inside: process ``pid``'s windows (the cat, its chat) don't show up in grab()."""
+    hidden = [h for h in own_windows(pid) if win32.user32.SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)]
+    try:
+        if hidden:
+            time.sleep(0.12)  # let the compositor drop them from the next frame
+        yield
+    finally:
+        for h in hidden:
+            win32.user32.SetWindowDisplayAffinity(h, WDA_NONE)
+
+
+def grab(rect: tuple[int, int, int, int]) -> QImage:
+    """Screen pixels of ``rect`` (physical coordinates, may span monitors)."""
+    x, y, r, b = rect
+    w, h = max(1, r - x), max(1, b - y)
+    screen = win32.user32.GetDC(None)
+    mem = gdi32.CreateCompatibleDC(screen)
+    bmp = gdi32.CreateCompatibleBitmap(screen, w, h)
+    old = gdi32.SelectObject(mem, bmp)
+    try:
+        gdi32.BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY)
+        bih = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(w * h * 4)
+        gdi32.SelectObject(mem, old)
+        gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bih), DIB_RGB_COLORS)
+        img = QImage(buf.raw, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+    finally:
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem)
+        win32.user32.ReleaseDC(None, screen)
+    return img
+
+
+PW_RENDERFULLCONTENT = 0x2
+win32.user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+win32.user32.PrintWindow.restype = wintypes.BOOL
+
+
+def grab_window(hwnd: int, frame: tuple[int, int, int, int]) -> QImage | None:
+    """The window's own pixels, even if other windows cover it - without bringing it to the
+    front (read-only).  ``frame`` = its visible bounds.  None if the app can't draw itself."""
+    rc = win32.RECT()
+    win32.user32.GetWindowRect(hwnd, ctypes.byref(rc))
+    w, h = rc.right - rc.left, rc.bottom - rc.top
+    if w < 2 or h < 2:
+        return None
+    screen = win32.user32.GetDC(None)
+    mem = gdi32.CreateCompatibleDC(screen)
+    bmp = gdi32.CreateCompatibleBitmap(screen, w, h)
+    old = gdi32.SelectObject(mem, bmp)
+    try:
+        ok = win32.user32.PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT)
+        gdi32.SelectObject(mem, old)
+        if not ok:
+            return None
+        bih = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(w * h * 4)
+        gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bih), DIB_RGB_COLORS)
+        img = QImage(buf.raw, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+    finally:
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem)
+        win32.user32.ReleaseDC(None, screen)
+    # crop the invisible resize borders: keep only the visible frame
+    x0, y0 = max(0, frame[0] - rc.left), max(0, frame[1] - rc.top)
+    img = img.copy(x0, y0, min(w - x0, frame[2] - frame[0]), min(h - y0, frame[3] - frame[1]))
+    # an app that can't draw itself this way returns a black (or blank) picture
+    step_x, step_y = max(1, img.width() // 9), max(1, img.height() // 9)
+    colors = {img.pixel(x, y) for x in range(step_x // 2, img.width(), step_x)
+              for y in range(step_y // 2, img.height(), step_y)}
+    if len(colors) <= 1:
+        return None
+    return img

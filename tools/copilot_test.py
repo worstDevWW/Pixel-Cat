@@ -40,9 +40,14 @@ sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat.llm import copilot_client as CC  # noqa: E402
+from pixelcat.bootstrap import build_platform  # noqa: E402
+from pixelcat.adapters.llm import copilot_client as CC  # noqa: E402
 from pixelcat.llm import external as X  # noqa: E402
-from pixelcat.llm import github_signin as GS  # noqa: E402
+from pixelcat.adapters.llm import github_signin as GS  # noqa: E402
+from pixelcat.llm.qt_chat import QtChatWorker  # noqa: E402
+from pixelcat.ports.llm import ChatRequest  # noqa: E402
+
+SECRETS = build_platform().secrets                 # keys.dat, as the app keeps it
 
 app = QApplication(sys.argv[:1])
 app.setQuitOnLastWindowClosed(False)
@@ -158,10 +163,10 @@ def run_worker(chat, history: list, model: str = "fake-model", think: bool = Tru
                timeout: float = 60.0, info: dict | None = None, cancel_after: float | None = None,
                web: bool = False, on_perm=None) -> dict:
     out: dict = {"tokens": [], "thinking": 0, "done": None, "failed": None, "used": [], "credits": []}
-    w = CC.CopilotWorker(model, chat, history, "You are Pixel, a test cat.", TOOLS, think, effort,
-                         X.MemoryCredentials({}), "key", info if info is not None else
-                         next((m for m in MODELS if m["id"] == model), {}))
-    w.web = web
+    req = ChatRequest(model, history, TOOLS, think, effort, X.MemoryCredentials({}), "key",
+                      info if info is not None else next((m for m in MODELS if m["id"] == model), {}), web=web,
+                      history=history, system="You are Pixel, a test cat.", conversation=chat)
+    w = QtChatWorker(lambda events: CC.CopilotJob(req, events), provider="copilot", model=model, local=False)
     if on_perm is not None:
         w.permission.connect(on_perm)
     w.token.connect(lambda t: out["tokens"].append(t))
@@ -244,7 +249,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     GS.CLIENT_ID = ""
     hidden = not GS.available()
     GS.CLIENT_ID = "Iv-pixel"
-    creds = X.Credentials()
+    creds = X.Credentials(secrets=SECRETS)
     shown: list = []
     info = GS.sign_in(creds, lambda code, uri: shown.append((code, uri)), threading.Event())
     raw = (Path(os.environ["APPDATA"]) / "PixelCat" / "keys.dat").read_bytes()
@@ -425,7 +430,8 @@ def wait(cond, timeout: float = 30.0) -> bool:
 def app_checks() -> None:  # noqa: C901 - a linear test
     from pixelcat import persistence
     from pixelcat.app import PixelCatApp
-    from pixelcat.desktop import win32
+    from pixelcat.bootstrap import build_platform, build_providers
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
     from pixelcat.settings import load_config
 
@@ -433,17 +439,17 @@ def app_checks() -> None:  # noqa: C901 - a linear test
     win32.set_dpi_awareness()
     cfg = load_config()
     saved = persistence.SavedState(autostart_asked=True)
-    pet = PixelCatApp(app, cfg, saved, selftest=1)
+    pet = PixelCatApp(app, cfg, saved, selftest=1, platform=build_platform(), providers=build_providers())
     pet.save = lambda: None
     from pixelcat.ui import dialogs
     dialogs.KeyDialog.show_near = lambda self, *a: None   # (never shown: no focus taken from the user)
-    pet.creds = X.MemoryCredentials({"copilot_key": "github_pat_fake"})
-    pet._ext_p("copilot").update(auth="key", login="octocat", limit=0)
-    pet._set_ext_models("copilot", MODELS)
-    pet._copilot_quota(force=True)
-    wait(lambda: isinstance(pet._ext_p("copilot").get("quota"), dict), 30)
+    pet.accounts.creds = X.MemoryCredentials({"copilot_key": "github_pat_fake"})
+    pet.accounts.ext_p("copilot").update(auth="key", login="octocat", limit=0)
+    pet.accounts.set_models("copilot", MODELS)
+    pet.limits.copilot_quota(force=True)
+    wait(lambda: isinstance(pet.accounts.ext_p("copilot").get("quota"), dict), 30)
     # the menu ---------------------------------------------------------------------------------------------
-    items = {i.key: i for i in pet._menu_items()}
+    items = {i.key: i for i in pet.menus.menu_items()}
     ai = next(c for c in items["settings"].children if c.key == "set_model")
     ext = next(c for c in ai.children if c.key == "ext")
     cop = next((c for c in ext.children if c.key == "ext_copilot"), None)
@@ -457,28 +463,28 @@ def app_checks() -> None:  # noqa: C901 - a linear test
           and labels.get("ext:state:copilot") == "Connected with a GitHub token (octocat)"
           and labels.get("ext:quota:copilot") == "Copilot plan: 3,120 of 20,000 used", str(labels))
     GS.CLIENT_ID = "Iv-pixel"
-    keys2 = [c.key for c in pet._provider_menu("copilot").children]
+    keys2 = [c.key for c in pet.provider_settings.provider_menu("copilot").children]
     check("...with Pixel Cat's client id the sign-in shows up", "ext:signin:copilot" in keys2)
     pet._on_menu("ext:climit:copilot:2000")
-    check("menu: the credit limit changes", pet._credit_budget().limit == 2000)
+    check("menu: the credit limit changes", pet.limits.credit_budget().limit == 2000)
     # a custom credit limit (Credit limit -> Custom...), up to the plan's own credits ----------------------
     pet._on_menu("ext:ccustom:copilot")
-    dlg = pet._key_dialog
+    dlg = pet.provider_settings.key_dialog
     answers = []
     for text in ("plenty", "25000", "12.5k"):
         dlg.field.setText(text)
         dlg._save()
-        wait(lambda: dlg.save.isEnabled() or pet._credit_budget().limit != 2000, 10)
+        wait(lambda: dlg.save.isEnabled() or pet.limits.credit_budget().limit != 2000, 10)
         answers.append(dlg.status.text() if dlg.save.isEnabled() else "ok")
-    climit = next(c for c in pet._provider_menu("copilot").children if c.key == "ext_climit_copilot").children
+    climit = next(c for c in pet.provider_settings.provider_menu("copilot").children if c.key == "ext_climit_copilot").children
     custom = next(c for c in climit if c.key == "ext:ccustom:copilot")
     check("Credit limit -> Custom...: up to the plan's 20,000 credits - more is refused in the dialog; 12.5k is kept",
           "understand" in answers[0] and "20,000" in answers[1] and answers[2] == "ok"
-          and pet._credit_budget().limit == 12500 and custom.checked and custom.label == "Custom: 12,500 credits"
+          and pet.limits.credit_budget().limit == 12500 and custom.checked and custom.label == "Custom: 12,500 credits"
           and custom.note == "UP TO 20,000", str(answers))
-    q = pet._ext_p("copilot")["quota"]
+    q = pet.accounts.ext_p("copilot")["quota"]
     q["total"] = 3000.0                                   # (a smaller plan)
-    labels = [c.label for c in next(c for c in pet._provider_menu("copilot").children
+    labels = [c.label for c in next(c for c in pet.provider_settings.provider_menu("copilot").children
                                     if c.key == "ext_climit_copilot").children]
     check("...a smaller plan: no presets above it, the whole plan as the top choice",
           labels == ["No limit", "500 credits", "1,000 credits", "2,000 credits", "3,000 credits (your whole plan)",
@@ -486,7 +492,7 @@ def app_checks() -> None:  # noqa: C901 - a linear test
     q["total"] = 20000.0
     pet._on_menu("ext:climit:copilot:2000")
     m = pet.menu
-    m.items = pet._menu_items()
+    m.items = pet.menus.menu_items()
     m.expanded = {"settings", "set_model", "ext", "ext_copilot"}
     m.u = 3
     w_, h_ = m._layout()
@@ -497,59 +503,59 @@ def app_checks() -> None:  # noqa: C901 - a linear test
     check("picking a Copilot model makes it the default", pet.cfg.model == "copilot:fake-model"
           and X.label(pet.cfg.model) == "Fake Model (GitHub)")
     # chatting ---------------------------------------------------------------------------------------------
-    pet._show_chat_quietly()
-    chat = pet.chat
+    pet.chat_ui.show_chat_quietly()
+    chat = pet.chat_ui.chat
 
     def say(text: str) -> None:
-        n = len(pet._popups)
-        pet._on_user_message(text)
-        wait(lambda: (pet.worker is None and not pet._task_active) or chat.choice.isVisible()
-             or chat._confirm_cb is not None or len(pet._popups) > n, 90)
+        n = len(pet.popups.open)
+        pet.session.on_user_message(text)
+        wait(lambda: (pet.session.worker is None and not pet.session.task_active) or chat.choice.isVisible()
+             or chat._confirm_cb is not None or len(pet.popups.open) > n, 90)
 
     S["script"] = [reply("Meow, hi!")]
     say("hi")
     reply1 = next((mm.text for mm in reversed(chat.msgs) if mm.role == "cat"), "")
     check("a chat with a Copilot model: the answer arrives; tokens are counted",
-          "Meow, hi!" in reply1 and pet._budget("copilot").used() == 110, f"{reply1!r} {pet._budget('copilot').used()}")
+          "Meow, hi!" in reply1 and pet.accounts.budget("copilot").used() == 110, f"{reply1!r} {pet.accounts.budget('copilot').used()}")
     S["script"] = [reply("", [("call_t", "get_time", {})]), reply("It's time for a nap.")]
     say("what time is it?")
     reply2 = next((mm.text for mm in reversed(chat.msgs) if mm.role == "cat"), "")
     check("a tool that needs no yes runs, its result goes back, then the answer",
-          "nap" in reply2 and any(mm.get("role") == "tool" and mm.get("tool_name") == "get_time" for mm in pet.history),
+          "nap" in reply2 and any(mm.get("role") == "tool" and mm.get("tool_name") == "get_time" for mm in pet.chat_state.history),
           repr(reply2))
     S["script"] = [reply("", [("call_u", "open_url", {"url": "https://example.com/"})]), reply("Okay, I won't.")]
     say("open example.com")
     asked = chat._confirm_cb is not None and chat.confirm.isVisible()
     if asked:
         chat._answer("no")                              # (declined: nothing opens)
-    wait(lambda: not pet._task_active, 60)
-    declined = any(mm.get("role") == "tool" and "declined" in str(mm.get("content")) for mm in pet.history)
+    wait(lambda: not pet.session.task_active, 60)
+    declined = any(mm.get("role") == "tool" and "declined" in str(mm.get("content")) for mm in pet.chat_state.history)
     sent = any("declined" in json.dumps(b.get("messages", [])) for b in S["bodies"][-1:])
     check("a tool that needs a yes is asked in the chat (as with every model) - declined, the model hears so",
           asked and declined and sent, f"asked={asked} declined={declined} sent={sent}")
     # Copilot's web_fetch asks through the app (like read_web_page) ------------------------------------------
     answers: list = []
-    pet._task_active = True
-    pet._copilot_permission("https://example.com/a", answers.append)
+    pet.session.task_active = True
+    pet.session._copilot_permission("https://example.com/a", answers.append)
     card1 = chat._confirm_cb is not None and "let Copilot read the web page https://example.com/a" in \
         chat.confirm_label.text()
     chat._answer("no")
-    pet._copilot_permission("https://example.com/b", answers.append)
+    pet.session._copilot_permission("https://example.com/b", answers.append)
     chat._answer("always")
-    pet._copilot_permission("https://example.com/c", answers.append)
+    pet.session._copilot_permission("https://example.com/c", answers.append)
     card3 = chat._confirm_cb is not None
-    pet._task_active = False
-    pet._copilot_permission("https://example.com/d", answers.append)
+    pet.session.task_active = False
+    pet.session._copilot_permission("https://example.com/d", answers.append)
     check("Copilot wants a page: the confirmation card (no -> not read; ALWAYS -> 'web' is remembered and the next "
           "page is read without asking - like read_web_page); no running task -> refused",
           card1 and answers == [False, True, True, False] and not card3 and "web" in saved.auto_approved_tools,
           str(answers))
     saved.auto_approved_tools.remove("web")
     # the credit limit ------------------------------------------------------------------------------------------
-    pet._on_copilot_credits(1999.0)
-    pet._on_copilot_credits(1.0)
+    pet.limits.on_copilot_credits(1999.0)
+    pet.limits.on_copilot_credits(1.0)
     S["script"] = [reply("Still here!")]
-    pet._on_user_message("are you there?")
+    pet.session.on_user_message("are you there?")
     wait(lambda: chat.choice.isVisible(), 20)
     card = chat.choice_label.text() if chat.choice.isVisible() else ""
     labels = [b_.text() for b_ in chat._choice_btns] if chat.choice.isVisible() else []
@@ -558,33 +564,33 @@ def app_checks() -> None:  # noqa: C901 - a linear test
           and "2,000" in card and "3,120 of 20,000" in card, f"{labels} {card[:160]}")
     if labels:
         chat._choice_btns[1].click()
-    wait(lambda: not pet._task_active, 60)
+    wait(lambda: not pet.session.task_active, 60)
     reply3 = next((mm.text for mm in reversed(chat.msgs) if mm.role == "cat"), "")
     check("RAISE: the limit is raised until the month ends, and the request goes on",
-          pet._credit_budget().allowed() == 3000 and "Still here!" in reply3, f"{pet._credit_budget().allowed()} {reply3!r}")
+          pet.limits.credit_budget().allowed() == 3000 and "Still here!" in reply3, f"{pet.limits.credit_budget().allowed()} {reply3!r}")
     # the plan's allowance used up -------------------------------------------------------------------------------
-    pet._ext_p("copilot")["credit_limit"] = 0
+    pet.accounts.ext_p("copilot")["credit_limit"] = 0
     S["script"] = [reply("allowance", status=402)] * 6
-    n_pop = len(pet._popups)
-    pet._on_user_message("one more?")
-    wait(lambda: len(pet._popups) > n_pop, 120)
-    pop = pet._popups[-1] if len(pet._popups) > n_pop else None
+    n_pop = len(pet.popups.open)
+    pet.session.on_user_message("one more?")
+    wait(lambda: len(pet.popups.open) > n_pop, 120)
+    pop = pet.popups.open[-1] if len(pet.popups.open) > n_pop else None
     text = pop.text.text() if pop is not None else ""
     check("Copilot's own allowance used up: a popup that says when it resets", pop is not None
           and pop.title == "Copilot allowance used up" and "Dec 1" in text, text[:160])
     if pop is not None:
         pop._finish(False)
-    wait(lambda: not pet._task_active)
+    wait(lambda: not pet.session.task_active)
     S["script"] = []
     # new chat, quit -------------------------------------------------------------------------------------------------
-    sid = pet._copilot.session_id if pet._copilot is not None else ""
-    pet.new_chat()
+    sid = pet.session._copilot.session_id if pet.session._copilot is not None else ""
+    pet.session.new_chat()
     time.sleep(2.0)
     left = CC._LOOP.run(CC._RT.client.list_sessions(), 30) if CC._RT.client is not None else []
-    check("new chat: the Copilot session is deleted", bool(sid) and pet._copilot is None
+    check("new chat: the Copilot session is deleted", bool(sid) and pet.session._copilot is None
           and all(x.session_id != sid for x in left))
     proc = getattr(CC._RT.client, "_cli_process", None)
-    pet._stop_copilot()
+    pet.session.stop_copilot()
     gone = proc is not None and proc.poll() is not None
     check("quit / sign-out: GitHub's runtime stops", CC._RT.client is None and gone,
           f"pid {getattr(proc, 'pid', None)} exit {proc.poll() if proc is not None else None}")

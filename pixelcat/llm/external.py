@@ -14,7 +14,7 @@
   in a month (``CreditBudget``).  When it is reached the chat offers to raise it for now.
 * Thinking on/off and effort, for external models.
 
-The requests themselves: anthropic_client.py (the official SDK), openai_client.py (the
+The requests themselves (in pixelcat/adapters/llm): anthropic_client.py (the official SDK), openai_client.py (the
 Responses API, with an API key or "Sign in with ChatGPT") and copilot_client.py (GitHub's
 official Copilot SDK).
 """
@@ -27,37 +27,62 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QThread, Signal
+from .. import paths, savecrypt, savegate
+from ..domain.secrets import KeyMissing, SecretStoreUnavailable
+from ..ports.llm import ProviderInfo
 
-from .. import paths, savecrypt
+if TYPE_CHECKING:
+    from ..ports import SecretStore
 
 log = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class Provider:
-    key: str
-    name: str            # the company
-    brand: str           # the models
-    signin: str          # the sign-in button
-    key_url: str         # where an API key is made
-    key_hint: str        # what a key starts with
-    usage_url: str       # where the account's usage / credits are
+Provider = ProviderInfo     # (the name it had before the port)
 
+
+def _key_text(name: str, brand: str, host: str) -> str:
+    return (f"Paste a key from your {name} account. I keep it encrypted for your Windows account and "
+            f"only ever send it to {host}.<br><br>Chats with {brand} models go to {name}, "
+            "including what my tools read (screenshots, files, window text).")
+
+
+_OPENAI_CREDITS = "Your OpenAI API credits are used up. Add credits on platform.openai.com (Billing)."
 
 ANTHROPIC = Provider("anthropic", "Anthropic", "Claude", "Sign in with Anthropic",
-                     "https://platform.claude.com/settings/keys", "sk-ant-", "https://platform.claude.com/")
+                     "https://platform.claude.com/settings/keys", "sk-ant-", "https://platform.claude.com/",
+                     signin_kind="cli", signed_in="Signed in with Anthropic", signed_out="Signed out of Anthropic.",
+                     key_removed="The Anthropic API key is removed.", key_title="Anthropic API key",
+                     key_text=_key_text("Anthropic", "Claude", "api.anthropic.com"),
+                     out_of_credits="Your Anthropic credit balance is used up. Add credits in the Claude Console "
+                                    "(Billing) - or claim the API credits your Claude plan may include.",
+                     build_part="external models")
 OPENAI = Provider("openai", "OpenAI", "ChatGPT", "Sign in with ChatGPT",
-                  "https://platform.openai.com/api-keys", "sk-", "https://chatgpt.com/settings/usage")
+                  "https://platform.openai.com/api-keys", "sk-", "https://chatgpt.com/settings/usage",
+                  signin_kind="browser", signed_in="Signed in with ChatGPT", signed_out="Signed out of ChatGPT.",
+                  key_removed="The OpenAI API key is removed.", key_title="OpenAI API key",
+                  key_text=_key_text("OpenAI", "ChatGPT", "api.openai.com"), out_of_credits=_OPENAI_CREDITS,
+                  build_part="external models")
 COPILOT = Provider("copilot", "GitHub", "Copilot", "Sign in with GitHub",
                    "https://github.com/settings/personal-access-tokens/new", "github_pat_",
-                   "https://github.com/settings/copilot")
+                   "https://github.com/settings/copilot",
+                   signin_kind="device", signed_in="Signed in with GitHub",
+                   signed_out="Signed out of GitHub. To take back Pixel Cat's access completely: GitHub settings "
+                              "&gt; Applications &gt; Authorized OAuth Apps.",
+                   key_kind="token", key_state="Connected with a GitHub token", key_use="Use a GitHub token...",
+                   key_change="Change GitHub token...", key_remove="Remove token",
+                   key_removed="The GitHub token is removed.", key_title="GitHub token for Copilot",
+                   key_text="Paste a <b>fine-grained</b> GitHub token with the <b>Copilot Requests</b> permission "
+                            "(under Account permissions). I keep it encrypted for your Windows account and only ever "
+                            "hand it to GitHub's Copilot runtime, which sends it to GitHub.<br><br>Chats with Copilot "
+                            "models go to GitHub, including what my tools read (screenshots, files, window text), and "
+                            "use your Copilot plan's AI credits.",
+                   key_noun="token", out_of_credits=_OPENAI_CREDITS,   # (the OpenAI text, as before)
+                   shows_login=True, credits=True, keeps_chat=True, runtime=True, build_part="copilot sdk")
 PROVIDERS: dict[str, Provider] = {p.key: p for p in (ANTHROPIC, OPENAI, COPILOT)}
 
 LIMITS = [0, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000,
@@ -211,14 +236,18 @@ def fmt_reset(at: datetime, now: datetime | None = None) -> str:
 
 # ------------------------------------------------------------------ keys and sign-ins
 class Credentials:
-    """API keys and sign-in tokens, encrypted for this Windows account (keys.dat)."""
+    """API keys and sign-in tokens, encrypted for this user account by the platform's secret store (keys.dat).
+    If the secret store can't be used right now (SecretStoreUnavailable) keys.dat is left as it is: ``locked``,
+    and ``set`` raises instead of writing for the rest of the run."""
 
     MAGIC = b"PXCATK1\n"
 
-    def __init__(self, folder: Path | None = None) -> None:
+    def __init__(self, folder: Path | None = None, *, secrets: SecretStore) -> None:
         self.folder = folder
+        self.secrets = secrets
         self._data: dict[str, Any] | None = None
         self._lock = threading.RLock()
+        self.locked = False
 
     def _path(self) -> Path:
         return (self.folder or paths.data_dir()) / "keys.dat"
@@ -229,10 +258,13 @@ class Credentials:
             try:
                 raw = self._path().read_bytes()
                 if raw.startswith(self.MAGIC):
-                    data = json.loads(savecrypt.unprotect(raw[len(self.MAGIC):]).decode("utf-8"))
+                    data = json.loads(self.secrets.unprotect(raw[len(self.MAGIC):]).decode("utf-8"))
                     self._data = data if isinstance(data, dict) else {}
             except FileNotFoundError:
                 pass
+            except (SecretStoreUnavailable, KeyMissing) as e:
+                self.locked = True
+                log.warning("keys.dat can't be opened right now (%s) - not using or changing it this run", e)
             except (OSError, ValueError, savecrypt.Unreadable):
                 log.warning("keys.dat can't be read (another account?) - external models need signing in again")
         return self._data
@@ -243,23 +275,28 @@ class Credentials:
 
     def set(self, name: str, value: Any) -> None:
         with self._lock:
-            data = self._load()
+            savegate.check("saving the keys")
+            data = dict(self._load())
+            if self.locked:
+                raise SecretStoreUnavailable("The saved keys couldn't be opened this run, so nothing was saved - "
+                                             "quit Pixel Cat, allow it to use the Keychain and start it again.")
             if value is None:
                 data.pop(name, None)
             else:
                 data[name] = value
-            blob = self.MAGIC + savecrypt.protect(json.dumps(data).encode("utf-8"))
+            blob = self.MAGIC + self.secrets.protect(json.dumps(data).encode("utf-8"))
             path = self._path()
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_bytes(blob)
             os.replace(tmp, path)
+            self._data = data                   # (only once it's saved: a failed save changes nothing)
 
 
 class MemoryCredentials(Credentials):
     """Credentials that are only tried, not kept (checking a new key)."""
 
     def __init__(self, data: dict[str, Any]) -> None:
-        super().__init__()
+        super().__init__(secrets=None)  # type: ignore[arg-type] - never read from or written to keys.dat
         self._data = dict(data)
 
     def set(self, name: str, value: Any) -> None:
@@ -459,42 +496,6 @@ class CreditBudget:
 
     def reset_at(self, now: datetime | None = None) -> datetime:
         return next_reset(self.period, now or datetime.now())
-
-
-# ------------------------------------------------------------------ the request thread
-class ExternalWorker(QThread):
-    """Like ollama_client.ChatWorker (same signals, same messages in), for an external model.
-    ``failed`` kinds: auth, ext_offline, timeout, limit (detail: JSON with why/reset/url),
-    refused, truncated, model_gone, denied, busy, too_long, error.  ``used``: tokens this request
-    used.  ``status``: what the model is doing meanwhile ("searching the web").
-    ``raw``: the model's reply as the provider's own blocks (replayed unchanged next time).
-    ``web``: the provider's own web search may be used (Settings: Web search)."""
-
-    token = Signal(str)
-    thinking = Signal(int)
-    done = Signal(str, list)
-    failed = Signal(str, str)
-    used = Signal(str, int)
-    status = Signal(str)
-
-    def __init__(self, provider: str, model: str, messages: list[dict[str, Any]],
-                 tools: list[dict[str, Any]] | None, think: bool, effort: str, creds: Credentials) -> None:
-        super().__init__()
-        self.provider, self.model = provider, model
-        self.messages, self.tools = messages, tools
-        self.think, self.effort = think, effort
-        self.creds = creds
-        self.web = False
-        self.raw: list[dict[str, Any]] | None = None
-        self.note = ""                       # something to tell the user once (e.g. "this model always thinks")
-        self._cancel = False
-
-    def cancel(self) -> None:
-        self._cancel = True
-
-    def limit(self, why: str, reset: datetime | None = None, detail: str = "") -> None:
-        self.failed.emit("limit", json.dumps({"provider": self.provider, "why": why, "detail": detail[:300],
-                                              "reset": reset.timestamp() if reset else None}))
 
 
 SEARCHING = "🔎 searching the web…"

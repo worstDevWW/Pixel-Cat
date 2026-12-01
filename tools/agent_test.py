@@ -96,7 +96,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     OUT.mkdir(parents=True, exist_ok=True)
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import control, inputs, uia, win32
+    from pixelcat.adapters.windows import control, inputs, uia, win32
     from pixelcat.logsetup import setup_logging
 
     setup_logging(False)
@@ -104,18 +104,20 @@ def main() -> int:  # noqa: C901 - a linear test script
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     from pixelcat.app import PixelCatApp
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.llm.agent import ToolOutput
     from pixelcat.llm.tools import ToolError
     from pixelcat.persistence import SavedState
     from pixelcat.settings import load_config
 
-    from pixelcat.desktop import inputs as _clip
+    from pixelcat.adapters.windows import inputs as _clip
     users_clipboard = _clip.backup_clipboard()   # put back at the end: the test uses the clipboard
     ed = Editor((260, 160, 900, 640))
-    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
     pet.start()
-    tb, ag = pet.toolbox, pet.agent
+    tb, ag = pet.session.toolbox, pet.session.agent
 
     def pump(seconds: float, until=None) -> bool:  # type: ignore[no-untyped-def]
         end = time.time() + seconds
@@ -165,7 +167,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     st = ed.state(pump)
     check("type_text into a field by element id", st.get("title") == "Weekend plan", f"{out} | {st.get('title')!r}")
     plan = "1. Pack bags\n2. Check the weather\n- bring snacks: äöü ß € 😺\n\tindented line"
-    from pixelcat.desktop import inputs as _inp
+    from pixelcat.adapters.windows import inputs as _inp
     clip_before = "clipboard content of the user 123"
     _inp.set_clipboard_text(clip_before)
     _, a, out = run("type_text", text=plan, element=ids.get("Editor"))
@@ -226,8 +228,8 @@ def main() -> int:  # noqa: C901 - a linear test script
           out.text.replace("\n", " | ")[:200])
 
     # ---------------------------------------------------------------- the chat window lying on top
-    pet.open_chat()
-    chat = pet.chat
+    pet.chat_ui.open_chat()
+    chat = pet.chat_ui.chat
     assert chat is not None
     pump(0.5)
     _, _, out = run("look_at_screen", target="PixelCat Test Editor")
@@ -298,7 +300,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     th = threading.Thread(target=lambda: box.append(_safe(lambda: ag.type(a['text'], a['_hwnd'], method='type'))))
     th.start()
     pump(0.6)
-    pet.open_chat()  # activates the chat window = another window comes to the front
+    pet.chat_ui.open_chat()  # activates the chat window = another window comes to the front
     chat.activateWindow()
     while th.is_alive():
         pump(0.02)
@@ -367,7 +369,7 @@ def main() -> int:  # noqa: C901 - a linear test script
         check("text that goes nowhere is reported as an error", False, "claimed success")
     except Exception as exc:  # noqa: BLE001
         check("text that goes nowhere is reported as an error", "nothing changed" in str(exc), str(exc)[:120])
-    from pixelcat.desktop import uia as _uia
+    from pixelcat.adapters.windows import uia as _uia
     real_focused_text = _uia.focused_text
     _uia.focused_text = lambda *a, **k: None       # pretend the app hides its text (like VS Code)
     try:
@@ -385,7 +387,7 @@ def main() -> int:  # noqa: C901 - a linear test script
         check("unknown element ids are rejected", True, str(exc))
 
     # ---------------------------------------------------------------- looking/reading never change anything
-    pet.open_chat()
+    pet.chat_ui.open_chat()
     chat.activateWindow()
     pump(0.5)
     fg_before = int(win32.user32.GetForegroundWindow() or 0)
@@ -414,18 +416,18 @@ def main() -> int:  # noqa: C901 - a linear test script
         spec, a = tb.prepare("open_app", {"name": "registry editor"})
         check("apps that need admin rights are detected", bool(a.get("_admin")) and a.get("_force_confirm")
               and a.get("_confirm") == "hard", tb.describe(spec, a))
-        pet.open_chat()
-        pet.set_auto_mode(True)
-        pet._begin_task()
-        pet._pending_calls = [{"name": "open_app", "arguments": {"name": "registry editor"}}]
-        pet._next_call()
+        pet.chat_ui.open_chat()
+        pet.session.set_auto_mode(True)
+        pet.session.begin_task()
+        pet.session._pending_calls = [{"name": "open_app", "arguments": {"name": "registry editor"}}]
+        pet.session._next_call()
         shown = chat._confirm_cb is not None
         check("admin apps ask even in auto mode (no ALWAYS button)", shown and chat.always_btn.isHidden()
               and "ADMIN" in chat.confirm_label.text(), chat.confirm_label.text()[:120])
         if shown:
             chat._answer("no")   # never actually start it
-        pet._end_task()
-        pet.set_auto_mode(False)
+        pet.session.end_task()
+        pet.session.set_auto_mode(False)
         chat.hide()
     except ToolError as exc:
         check("apps that need admin rights are detected", True, f"Registry Editor not in the Start menu here: {exc}")
@@ -449,15 +451,15 @@ def main() -> int:  # noqa: C901 - a linear test script
 
 
 def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-def]  # noqa: C901
-    from pixelcat.desktop import control, uia, win32
+    from pixelcat.adapters.windows import control, uia, win32
 
-    pet.open_chat()
+    pet.chat_ui.open_chat()
     cards = [0]
 
     def converse(msg: str, ok_words: tuple[str, ...], timeout: float = 400) -> list[str]:
         n0 = len(chat.msgs)
         t0 = time.time()
-        pet._on_user_message(msg)
+        pet.session.on_user_message(msg)
         chat.add("user", msg)
         end = time.time() + timeout
         while time.time() < end:
@@ -469,9 +471,9 @@ def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-
                 print("  card:", text.replace("<b>", "").replace("</b>", "")[:160], "->", "yes" if ok else "NO",
                       flush=True)
                 chat._answer("yes" if ok else "no")
-            if not pet._task_active and pet.worker is None and pet._tool_thread is None:
+            if not pet.session.task_active and pet.session.worker is None and pet.session._tool_thread is None:
                 pump(0.3)
-                if not pet._task_active:
+                if not pet.session.task_active:
                     break
             time.sleep(0.02)
         lines = [f"{m.role}: {m.text}" for m in chat.msgs[n0:]]
@@ -501,7 +503,7 @@ def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-
     pump(0.4)
     ag.snap = None
     _, _, _o = (lambda: (None, None, None))()
-    from pixelcat.desktop import uia as _u, inputs as _in
+    from pixelcat.adapters.windows import uia as _u, inputs as _in
     win = next(w for w in control.list_app_windows(pet.own_pid) if w.title == "PixelCat Test Editor")
     snap = _u.snapshot(win.hwnd)
     edit = next(e for e in snap.elements if e.name == "Editor")
@@ -514,7 +516,7 @@ def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-
     time.sleep(0.5)
     _in.write_clipboard(saved or [], private=False)
     _in.press_combo(_in.parse_combo("ctrl+home"))   # text cursor at the start, like after opening a file
-    pet.new_chat()
+    pet.session.new_chat()
     out = converse("There is a simple bug in the code in the window 'PixelCat Test Editor'. Find it and fix it.",
                    ("PixelCat Test Editor", "Test Editor"))
     st = ed.state(pump)
@@ -530,7 +532,7 @@ def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-
         return
     # 2) the user's example: Notepad
     before = {w.hwnd for w in control.list_app_windows(pet.own_pid)}
-    n_hist = len(pet.history)
+    n_hist = len(pet.chat_state.history)
     out = converse("Open Notepad, make a new file and write a plan for a relaxed weekend trip to Munich.",
                    ("notepad", "editor"))
     np_wins = [w for w in control.list_app_windows(pet.own_pid) if w.app.lower() == "notepad"]
@@ -544,7 +546,7 @@ def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-
     print("  notepad text:", text[:600].replace("\r", "\n"), flush=True)
     check("AI opened Notepad and wrote the plan", target is not None and len(text) > 150,
           f"{len(text)} chars in {target.label() if target else '-'}")
-    typed = [c["function"]["arguments"].get("text", "") for m in pet.history[n_hist:] if m.get("tool_calls")
+    typed = [c["function"]["arguments"].get("text", "") for m in pet.chat_state.history[n_hist:] if m.get("tool_calls")
              for c in m["tool_calls"] if c["function"]["name"] == "type_text"]
     norm = lambda t: t.replace("\r\n", "\n").replace("\r", "\n").strip()  # noqa: E731
     check("Notepad holds exactly the text the AI wrote", bool(typed) and all(norm(t) in norm(text) for t in typed),
@@ -553,7 +555,7 @@ def chat_test(pet, chat, app, pump, ed, ag) -> None:  # type: ignore[no-untyped-
     check("the cat replied briefly afterwards", any(ln.startswith("cat:") and len(ln) < 900 for ln in out[-3:]))
     # clean up: empty our tab and close it (an empty untitled tab closes without asking)
     if target is not None:
-        from pixelcat.desktop import inputs
+        from pixelcat.adapters.windows import inputs
         hw = target.hwnd
         if inputs.bring_to_front(hw):
             inputs.press_combo(inputs.parse_combo("ctrl+a"))

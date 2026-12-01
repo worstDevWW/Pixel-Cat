@@ -1,0 +1,7 @@
+# Test suite:  pip install -r requirements-dev.txt  then  python -m pytest
+-r requirements.txt
+pytest>=8,<10
+pytest-cov>=5
+pytest-timeout>=2.3
+pytest-qt>=4.4
+cryptography>=44      # Ed25519 update verification (a runtime dependency on macOS only; the tests run it on every OS)

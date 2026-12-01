@@ -78,7 +78,7 @@ def check(name: str, ok: bool, info: str = "") -> None:
 def main() -> int:  # noqa: C901 - a linear test script
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import win32
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
 
     setup_logging(False)
@@ -86,20 +86,22 @@ def main() -> int:  # noqa: C901 - a linear test script
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     from pixelcat.app import PixelCatApp
-    from pixelcat.desktop.monitors import primary
+    from pixelcat.bootstrap import build_platform, build_providers
+    from pixelcat.domain import primary
     from pixelcat.engine.states import S
     from pixelcat.persistence import SavedState
     from pixelcat.settings import load_config
 
-    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
     pet.start()
     b = pet.brain
-    mon = primary(pet.monitors)
+    mon = primary(pet.world_state.monitors)
     wx, wy = (mon.work[0] + mon.work[2]) // 2 - 450, (mon.work[1] + mon.work[3]) // 2 - 150
     samples: list[tuple[float, float, str, float]] = []
     hwnd_box = [0]
-    real_tick = pet._tick
+    real_tick = pet.world.tick
 
     def timed_tick() -> None:
         real_tick()
@@ -136,7 +138,7 @@ def main() -> int:  # noqa: C901 - a linear test script
         return h, hwnd
 
     def sit_on(hwnd: int) -> bool:
-        pet._refresh_windows()
+        pet.world.refresh_windows()
         top = next((t for t in b.smap.tops if t.hwnd == hwnd), None)
         if top is None:
             return False
@@ -212,8 +214,8 @@ def main() -> int:  # noqa: C901 - a linear test script
     say(h, "quit", "")
     # ---------------------------------------------------------------- our own chat window
     pump(1.0)
-    pet._show_chat_quietly()                  # (shown without taking the keyboard)
-    chat = pet.chat
+    pet.chat_ui.show_chat_quietly()                  # (shown without taking the keyboard)
+    chat = pet.chat_ui.chat
     assert chat is not None
     chat_hwnd = int(chat.winId())
     win32.move_window(chat_hwnd, wx, wy, chat.width(), chat.height(), topmost=False)

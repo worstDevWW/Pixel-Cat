@@ -1,11 +1,13 @@
 """Saved chats (the chat's clock button, /history).
 
-Every conversation is kept in ``%APPDATA%\\PixelCat\\chats`` - the newest ``KEEP``, older ones
-are deleted - encrypted for this Windows account (DPAPI, like the save), so another account or
-PC can't read them.  A chat holds what the chat window showed and what the AI remembers (its
+Every conversation is kept in the PixelCat data folder's ``chats`` - the newest ``KEEP``, older
+ones are deleted - encrypted for this user account by the platform's secret store (like the
+save), so another account or PC can't read them.  A chat holds what the chat window showed and what the AI remembers (its
 history - without screenshots, and without a model's own replay blocks, which only count
 within a running task), plus the chat's own model and effort.  An index (encrypted too)
 keeps titles, dates and some text to search, so the list opens without opening every chat.
+If the secret store can't be used right now (SecretStoreUnavailable), the store is ``locked``:
+nothing is written for the rest of the run, so the saved chats and their index stay as they are.
 """
 from __future__ import annotations
 
@@ -17,9 +19,13 @@ import secrets
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import paths, savecrypt
+from . import paths, savecrypt, savegate
+from .domain.secrets import KeyMissing, SecretStoreUnavailable
+
+if TYPE_CHECKING:
+    from .ports import SecretStore
 
 log = logging.getLogger(__name__)
 
@@ -72,8 +78,10 @@ def clean_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 class ChatStore:
-    def __init__(self, folder: Path | None = None) -> None:
+    def __init__(self, folder: Path | None = None, *, secrets: SecretStore) -> None:
         self._folder = folder
+        self.secrets = secrets
+        self.locked = False             # the secret store couldn't open a chat this run: nothing is written
 
     # ------------------------------------------------------------------ files
     def folder(self) -> Path:
@@ -86,14 +94,24 @@ class ChatStore:
             raise ValueError(f"not a chat id: {cid!r}")
         return self.folder() / f"{cid}.chat"
 
-    @staticmethod
-    def _read(path: Path) -> Any:
-        return json.loads(savecrypt.unprotect(path.read_bytes()).decode("utf-8"))
+    def _read(self, path: Path) -> Any:
+        try:
+            plain = self.secrets.unprotect(path.read_bytes())
+        except (SecretStoreUnavailable, KeyMissing):
+            self.locked = True
+            raise
+        return json.loads(plain.decode("utf-8"))
 
-    @staticmethod
-    def _write(path: Path, data: Any) -> None:
-        blob = savecrypt.protect(json.dumps(data, ensure_ascii=False, separators=(",", ":"),
-                                            default=str).encode("utf-8"))
+    def _write(self, path: Path, data: Any) -> None:
+        savegate.check("saving the chats")
+        if self.locked:
+            raise SecretStoreUnavailable("the saved chats couldn't be opened this run - not writing them")
+        try:
+            blob = self.secrets.protect(json.dumps(data, ensure_ascii=False, separators=(",", ":"),
+                                                   default=str).encode("utf-8"))
+        except SecretStoreUnavailable:
+            self.locked = True
+            raise
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_bytes(blob)
         for attempt in range(20):        # (a virus scanner may hold the file for a moment)
@@ -113,6 +131,9 @@ class ChatStore:
         if path.is_file():
             try:
                 items = [ChatInfo(**d) for d in self._read(path)]
+            except SecretStoreUnavailable as exc:
+                log.warning("the saved chats can't be opened right now: %s", exc)
+                return []
             except Exception as exc:  # noqa: BLE001 - damaged: built again from the chats
                 log.warning("chat index unreadable (%s) - rebuilding it", exc)
         if items is None:
@@ -175,11 +196,18 @@ class ChatStore:
             log.warning("couldn't delete chat %s: %s", cid, exc)
 
     def delete(self, cid: str) -> None:
+        savegate.check("deleting a chat")
+        items = self.index()
+        if self.locked:                  # (the index can't be written: the chat stays in it and on disk)
+            raise SecretStoreUnavailable("the saved chats couldn't be opened this run - not deleting one")
         self._remove(cid)
-        self._write_index([i for i in self.index() if i.id != cid])
+        self._write_index([i for i in items if i.id != cid])
 
     def delete_all(self) -> int:
+        savegate.check("deleting the chats")
         items = self.index()
+        if self.locked:                  # (the index can't be written: every chat stays)
+            raise SecretStoreUnavailable("the saved chats couldn't be opened this run - not deleting them")
         for i in items:
             self._remove(i.id)
         self._write_index([])

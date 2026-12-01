@@ -74,7 +74,7 @@ def main() -> int:
 
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import win32
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
 
     setup_logging(False)
@@ -82,13 +82,15 @@ def main() -> int:
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     from pixelcat.app import PixelCatApp
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.engine.states import S
     from pixelcat.persistence import SavedState
     from pixelcat.settings import load_config
 
     cfg = load_config()
     cfg.explore_windows = False          # (window tops and edges only - not the surfaces inside windows)
-    pet = PixelCatApp(app, cfg, SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, cfg, SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
     pet.start()
     b = pet.brain
@@ -118,9 +120,9 @@ def main() -> int:
             pet.overlay.grab().save(str(OUT / f"{len(shots):02d}_{tag}.png"))
 
     pump(2.0)
-    test_tops = [t for t in b.smap.tops if b.win_rects.get(t.hwnd) and t.hwnd in pet._known_hwnds]
+    test_tops = [t for t in b.smap.tops if b.win_rects.get(t.hwnd) and t.hwnd in pet.world._known_hwnds]
     by_hwnd = {}
-    for w in __import__("pixelcat.desktop.windows", fromlist=["x"]).enumerate_windows(pet.own_pid):
+    for w in __import__("pixelcat.adapters.windows.windows", fromlist=["x"]).enumerate_windows(pet.own_pid):
         if w.title.startswith("PixelCat test window") and w.title[-1] not in by_hwnd:
             by_hwnd[w.title[-1]] = w.hwnd       # (the topmost one, should an old one be left over)
     check("test windows detected as surfaces", all(any(t.hwnd == h for t in test_tops) for h in by_hwnd.values()),

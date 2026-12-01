@@ -44,10 +44,15 @@ sys.path.insert(0, str(ROOT))
 import requests  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat.llm import anthropic_client as AC  # noqa: E402
-from pixelcat.llm import chatgpt_signin as CS  # noqa: E402
+from pixelcat.bootstrap import build_platform  # noqa: E402
+from pixelcat.adapters.llm import anthropic_client as AC  # noqa: E402
+from pixelcat.adapters.llm import chatgpt_signin as CS  # noqa: E402
 from pixelcat.llm import external as X  # noqa: E402
-from pixelcat.llm import openai_client as OC  # noqa: E402
+from pixelcat.adapters.llm import openai_client as OC  # noqa: E402
+from pixelcat.llm.qt_chat import QtChatWorker  # noqa: E402
+from pixelcat.ports.llm import ChatRequest  # noqa: E402
+
+SECRETS = build_platform().secrets                 # keys.dat, as the app keeps it
 
 app = QApplication(sys.argv[:1])
 app.setQuitOnLastWindowClosed(False)
@@ -395,9 +400,19 @@ CS.URLS.update(issuer=BASE + "/auth", authorize=BASE + "/auth/authorize", token=
 CS.PORT = 0
 
 
+def anthropic_worker(model, messages, tools, think, effort, creds, info=None, auth="key") -> QtChatWorker:
+    req = ChatRequest(model, messages, tools, think, effort, creds, auth, info or {})
+    return QtChatWorker(lambda events: AC.AnthropicChat(req, events), provider="anthropic", model=model, local=False)
+
+
+def openai_worker(model, messages, tools, think, effort, creds, auth="key") -> QtChatWorker:
+    req = ChatRequest(model, messages, tools, think, effort, creds, auth)
+    return QtChatWorker(lambda events: OC.OpenAIChat(req, events), provider="openai", model=model, local=False)
+
+
 def run_worker(w, timeout: float = 20.0, web: bool = False) -> dict:
     out: dict = {"tokens": [], "thinking": 0, "done": None, "failed": None, "used": [], "status": []}
-    w.web = web
+    w.job.web = web
     w.status.connect(lambda s: out["status"].append(s))
     w.token.connect(lambda t: out["tokens"].append(t))
     w.thinking.connect(lambda n: out.__setitem__("thinking", n))
@@ -493,14 +508,14 @@ def main() -> int:  # noqa: C901 - a linear test script
           and tl == [(200_000, 250_000), (968_000, 990_000), (128_000, 130_000), (None, None)], str(tl))
 
     # keys --------------------------------------------------------------------------------------
-    cr = X.Credentials()
+    cr = X.Credentials(secrets=SECRETS)
     cr.set("anthropic_key", "sk-ant-secret-123")
     raw = (Path(os.environ["APPDATA"]) / "PixelCat" / "keys.dat").read_bytes()
     check("keys.dat is encrypted (the key isn't in it as text) and reads back",
-          b"sk-ant-secret" not in raw and X.Credentials().get("anthropic_key") == "sk-ant-secret-123")
+          b"sk-ant-secret" not in raw and X.Credentials(secrets=SECRETS).get("anthropic_key") == "sk-ant-secret-123")
     mem = X.MemoryCredentials({"openai_key": "sk-try"})
     mem.set("x", 1)
-    check("a key that is only being checked is never written", X.Credentials().get("openai_key") is None
+    check("a key that is only being checked is never written", X.Credentials(secrets=SECRETS).get("openai_key") is None
           and mem.get("openai_key") == "sk-try")
 
     # messages ------------------------------------------------------------------------------------
@@ -537,12 +552,12 @@ def main() -> int:  # noqa: C901 - a linear test script
           and items.index(pic[1]) > items.index(outs[1]))
 
     # Claude --------------------------------------------------------------------------------------
-    creds = X.Credentials()
+    creds = X.Credentials(secrets=SECRETS)
     info = {"adaptive": True, "effort": ["low", "medium", "high", "xhigh", "max"], "max_tokens": 128000}
     S["mode"] = "tool"
     tools = [{"type": "function", "function": {"name": "open_app", "description": "Open an app",
                                                "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}}}]
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], tools, True, "high", creds, info))
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], tools, True, "high", creds, info))
     body, hdr = S["bodies"][-1], S["headers"][-1]
     check("Claude: streamed text, thinking shown, the tool call (with its id and arguments)",
           out["done"] is not None and out["done"][0] == "Hello there!" and out["thinking"] > 0
@@ -556,37 +571,37 @@ def main() -> int:  # noqa: C901 - a linear test script
           and body.get("fallbacks") == "default" and "thinking-binding-controls-2026-08-01" in hdr.get("anthropic-beta", "")
           and "server-side-fallback-2026-07-01" in hdr.get("anthropic-beta", "") and key_of(hdr) == "sk-ant-secret-123",
           json.dumps({k: body.get(k) for k in ("thinking", "output_config", "fallbacks")}))
-    w = AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], tools, True, "high", creds, info)
+    w = anthropic_worker("claude-opus-5-5", HISTORY[:2], tools, True, "high", creds, info)
     run_worker(w)
     check("...the reply's own blocks kept for next time (thinking with its signature)",
           w.raw is not None and w.raw[0].get("type") == "thinking" and w.raw[0].get("signature") == "SIG1")
     S["mode"] = "off_once"
     n0 = len(S["bodies"])
-    out = run_worker(AC.AnthropicWorker("claude-sonnet-5-5", HISTORY[:2], None, False, "max", creds, info))
+    out = run_worker(anthropic_worker("claude-sonnet-5-5", HISTORY[:2], None, False, "max", creds, info))
     sent = [bd.get("thinking", {}).get("type") for bd in S["bodies"][n0:]]
     check("thinking off: 'disabled' refused -> 'between_tools' (effort capped at high) - and remembered",
           out["done"] is not None and sent == ["disabled", "between_tools"]
           and S["bodies"][-1]["output_config"]["effort"] == "high", str(sent))
     n0 = len(S["bodies"])
-    run_worker(AC.AnthropicWorker("claude-sonnet-5-5", HISTORY[:2], None, False, "low", creds, info))
+    run_worker(anthropic_worker("claude-sonnet-5-5", HISTORY[:2], None, False, "low", creds, info))
     check("...the next request starts with what worked", [bd.get("thinking", {}).get("type")
                                                           for bd in S["bodies"][n0:]] == ["between_tools"])
     S["mode"] = "rate"
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
     det = json.loads(out["failed"][1]) if out["failed"] and out["failed"][0] == "limit" else {}
     left = (datetime.fromtimestamp(det["reset"]) - datetime.now()).total_seconds() if det.get("reset") else 0
     check("rate limit: reported as the provider's limit, with when it lifts", det.get("why") == "rate"
           and 500 < left < 700, str(out["failed"]))
     S["mode"] = "credits"
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
     check("credits used up: the provider's limit (no reset)", out["failed"] and out["failed"][0] == "limit"
           and json.loads(out["failed"][1])["why"] == "credits", str(out["failed"]))
     S["mode"] = "refusal"
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
     check("a refusal is reported (not shown as an empty answer)", out["failed"] and out["failed"][0] == "refused",
           str(out["failed"]))
     S["mode"] = "text"
-    from pixelcat.llm import ant_tool
+    from pixelcat.adapters.llm import ant_tool
     d = ant_tool.signin_dir()                         # (what ant writes when signing in)
     (d / "configs").mkdir(parents=True, exist_ok=True)
     (d / "credentials").mkdir(parents=True, exist_ok=True)
@@ -594,7 +609,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     (d / "credentials" / "default.json").write_text(json.dumps({"access_token": "tok-signin",
                                                                 "expires_at": int(time.time()) + 3600}))
     os.environ["ANTHROPIC_API_KEY"] = "sk-ant-env"     # (must not be used for the sign-in)
-    run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info, auth="signin"))
+    run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info, auth="signin"))
     os.environ.pop("ANTHROPIC_API_KEY")
     shutil.rmtree(d)
     check("signed in with Anthropic: Pixel Cat's own sign-in is used - not the saved key, not the environment",
@@ -604,14 +619,14 @@ def main() -> int:  # noqa: C901 - a linear test script
           and ms[0]["adaptive"] and ms[0]["effort"][-1] == "max" and ms[1]["effort"] == []
           and ms[0]["context"] == 1_000_000)
     S["mode"] = "too_long"
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info))
     S["mode"] = "text"
     check("Claude: a request that is too long is reported as such (with the numbers)",
           out["failed"] is not None and out["failed"][0] == "too_long"
           and json.loads(out["failed"][1])["limit"] == 200_000, str(out["failed"]))
     # Claude's web search -------------------------------------------------------------------------
     S["mode"] = "search"
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], tools, True, "medium", creds, info), web=True)
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], tools, True, "medium", creds, info), web=True)
     body = S["bodies"][-1]
     ws = [t for t in body.get("tools", []) if t.get("name") == "web_search"]
     text = out["done"][0] if out["done"] else ""
@@ -620,14 +635,14 @@ def main() -> int:  # noqa: C901 - a linear test script
           ws == [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}] and len(body["tools"]) == 2
           and "Cats are napping." in text and "**Sources:** [Cat News](https://news.example.org/cats)" in text
           and X.SEARCHING in out["status"], f"{ws} {text!r} {out['status']}")
-    run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], tools, True, "medium", creds, info), web=False)
-    run_worker(AC.AnthropicWorker("claude-old", HISTORY[:2], tools, True, "medium", creds,
-                                  dict(info, web_search=False)), web=True)
+    run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], tools, True, "medium", creds, info), web=False)
+    run_worker(anthropic_worker("claude-old", HISTORY[:2], tools, True, "medium", creds,
+                                dict(info, web_search=False)), web=True)
     check("...off (Settings) or a model without it: no web search tool",
           all(t.get("name") != "web_search" for b_ in S["bodies"][-2:] for t in b_.get("tools", [])))
     S["mode"] = "pause_once"
     n0 = len(S["bodies"])
-    out = run_worker(AC.AnthropicWorker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info), web=True)
+    out = run_worker(anthropic_worker("claude-opus-5-5", HISTORY[:2], None, True, "medium", creds, info), web=True)
     cont = S["bodies"][-1]["messages"][-1] if len(S["bodies"]) > n0 else {}
     check("a reply paused during long searches (pause_turn) is sent back and continued; tokens of both counted",
           len(S["bodies"]) == n0 + 2 and cont.get("role") == "assistant"
@@ -635,7 +650,7 @@ def main() -> int:  # noqa: C901 - a linear test script
           and "Cats are napping." in out["done"][0] and len(out["used"]) == 2, str(cont)[:200])
     S["mode"] = "search_off"
     n0 = len(S["bodies"])
-    w_ = AC.AnthropicWorker("claude-sonnet-5-5", HISTORY[:2], None, True, "medium", creds, info)
+    w_ = anthropic_worker("claude-sonnet-5-5", HISTORY[:2], None, True, "medium", creds, info)
     out = run_worker(w_, web=True)
     check("web search turned off for the organization: asked again without it, and the chat is told once",
           out["done"] is not None and len(S["bodies"]) == n0 + 2 and "turned off" in w_.note, w_.note)
@@ -644,7 +659,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     # OpenAI --------------------------------------------------------------------------------------
     creds.set("openai_key", "sk-oa-1")
     S["oa_mode"] = "tool"
-    out = run_worker(OC.OpenAIWorker("gpt-6.1", HISTORY[:2], tools, True, "high", creds, "key"))
+    out = run_worker(openai_worker("gpt-6.1", HISTORY[:2], tools, True, "high", creds, "key"))
     body = S["bodies"][-1]
     check("OpenAI: streamed text, the tool call, tokens counted",
           out["done"] == ("Hi from GPT", [{"id": "call_9", "name": "open_app", "arguments": {"name": "Paint"}}])
@@ -655,20 +670,20 @@ def main() -> int:  # noqa: C901 - a linear test script
           and S["headers"][-1]["Authorization"] == "Bearer sk-oa-1")
     S["oa_mode"] = "no_effort"
     n0 = len(S["bodies"])
-    out = run_worker(OC.OpenAIWorker("o5-mini", HISTORY[:2], None, True, "medium", creds, "key"))
+    out = run_worker(openai_worker("o5-mini", HISTORY[:2], None, True, "medium", creds, "key"))
     check("reasoning.effort refused -> asked again without it", out["done"] is not None
           and ["reasoning" in bd for bd in S["bodies"][n0:]] == [True, False])
     S["oa_mode"] = "plan"
-    out = run_worker(OC.OpenAIWorker("gpt-6.1", HISTORY[:2], None, True, "medium", creds, "key"))
+    out = run_worker(openai_worker("gpt-6.1", HISTORY[:2], None, True, "medium", creds, "key"))
     check("the ChatGPT plan's limit: the provider's limit (no reset time made up)",
           out["failed"] and json.loads(out["failed"][1]) == {"provider": "openai", "why": "plan", "detail": "limit",
                                                              "reset": None}, str(out["failed"]))
     S["oa_mode"] = "too_long"
-    out = run_worker(OC.OpenAIWorker("gpt-6.1", HISTORY[:2], None, True, "medium", creds, "key"))
+    out = run_worker(openai_worker("gpt-6.1", HISTORY[:2], None, True, "medium", creds, "key"))
     check("OpenAI: context_length_exceeded is reported as 'too long'", out["failed"] is not None
           and out["failed"][0] == "too_long", str(out["failed"]))
     S["oa_mode"] = "search"
-    out = run_worker(OC.OpenAIWorker("gpt-6.1", HISTORY[:2], tools, True, "medium", creds, "key"), web=True)
+    out = run_worker(openai_worker("gpt-6.1", HISTORY[:2], tools, True, "medium", creds, "key"), web=True)
     body = S["bodies"][-1]
     text = out["done"][0] if out["done"] else ""
     check("OpenAI web search (on): {type: web_search} next to the cat's tools; 'searching' shown; the inline "
@@ -678,7 +693,7 @@ def main() -> int:  # noqa: C901 - a linear test script
           and text.endswith("**Sources:** [Cat - Wiki](https://wiki.example.org/Cat)"), repr(text))
     S["oa_mode"] = "no_search"
     n0 = len(S["bodies"])
-    w_ = OC.OpenAIWorker("gpt-6.1-mini", HISTORY[:2], None, False, "medium", creds, "key")
+    w_ = openai_worker("gpt-6.1-mini", HISTORY[:2], None, False, "medium", creds, "key")
     out = run_worker(w_, web=True)
     check("...a model that refuses web search: asked again without it (and the chat is told)",
           out["done"] is not None and [{"type": "web_search"} in b_.get("tools", []) for b_ in S["bodies"][n0:]]
@@ -743,13 +758,13 @@ def main() -> int:  # noqa: C901 - a linear test script
     S["bad_sig"] = False
     check("...an ID token with a bad signature is refused", "signature" in bad, bad)
     S["oa_mode"] = "tool"
-    out = run_worker(OC.OpenAIWorker("gpt-6.1-sol", HISTORY[:2], None, True, "medium", creds, "chatgpt"))
+    out = run_worker(openai_worker("gpt-6.1-sol", HISTORY[:2], None, True, "medium", creds, "chatgpt"))
     check("requests with the ChatGPT sign-in: the access token", S["headers"][-1]["Authorization"] == "Bearer chatgpt-AT"
           and out["done"] is not None)
     c = creds.get("chatgpt")
     c.update(access_token="chatgpt-old", expires_at=time.time() - 10)
     creds.set("chatgpt", c)
-    out = run_worker(OC.OpenAIWorker("gpt-6.1-sol", HISTORY[:2], None, True, "medium", creds, "chatgpt"))
+    out = run_worker(openai_worker("gpt-6.1-sol", HISTORY[:2], None, True, "medium", creds, "chatgpt"))
     check("...an expired sign-in is renewed first (refresh token rotated)", out["done"] is not None
           and S["headers"][-1]["Authorization"] == "Bearer chatgpt-new" and creds.get("chatgpt")["refresh_token"] == "R2"
           and S["token"][-1]["grant_type"] == "refresh_token" and S["token"][-1]["client_id"] == "oaiapp_123")
@@ -807,7 +822,8 @@ def wait(cond, timeout: float = 20.0) -> bool:
 def app_checks(creds) -> None:  # noqa: C901 - a linear test
     from pixelcat import persistence
     from pixelcat.app import PixelCatApp
-    from pixelcat.desktop import win32
+    from pixelcat.bootstrap import build_platform, build_providers
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
     from pixelcat.settings import load_config
 
@@ -815,16 +831,16 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     win32.set_dpi_awareness()
     cfg = load_config()
     saved = persistence.SavedState(autostart_asked=True)
-    pet = PixelCatApp(app, cfg, saved, selftest=1)
+    pet = PixelCatApp(app, cfg, saved, selftest=1, platform=build_platform(), providers=build_providers())
     pet.save = lambda: None
-    pet.creds = creds
+    pet.accounts.creds = creds
     pet.creds.set("anthropic_key", "sk-ant-secret-123")
     # the key dialog: a bad key, then a good one ----------------------------------------------------
     pet.creds.set("anthropic_key", None)
     from pixelcat.ui import dialogs
     dialogs.KeyDialog.show_near = lambda self, *a: None   # (never shown: no focus taken from the user)
-    pet._ask_key("anthropic")
-    dlg = pet._key_dialog
+    pet.provider_settings._ask_key("anthropic")
+    dlg = pet.provider_settings.key_dialog
     dlg.field.setText("sk-ant-bad")
     dlg._save()
     wait(lambda: dlg.save.isEnabled())
@@ -834,14 +850,14 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     wait(lambda: pet.creds.get("anthropic_key") == "sk-ant-good")
     check("key dialog: a wrong key is refused in the dialog; a good one is checked, kept, the models loaded",
           "wasn't accepted" in refused and pet.creds.get("anthropic_key") == "sk-ant-good"
-          and pet._ext_auth("anthropic") == "key" and len(pet._ext_models("anthropic")) == 2, refused)
-    for p in list(pet._popups):
+          and pet.accounts.auth("anthropic") == "key" and len(pet.accounts.models("anthropic")) == 2, refused)
+    for p in list(pet.popups.open):
         try:
             p._finish(False)                         # (answered: the app forgets it too)
         except RuntimeError:
-            pet._popups.remove(p) if p in pet._popups else None
+            pet.popups.open.remove(p) if p in pet.popups.open else None
     # the menu ---------------------------------------------------------------------------------------
-    items = {i.key: i for i in pet._menu_items()}
+    items = {i.key: i for i in pet.menus.menu_items()}
     ai = next(c for c in items["settings"].children if c.key == "set_model")
     ext = next(c for c in ai.children if c.key == "ext")
     claude = next(c for c in ext.children if c.key == "ext_anthropic")
@@ -859,13 +875,13 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     pet._on_menu("ext:websearch")
     from pixelcat.ui.chat import md_to_html
     linked = md_to_html("See [Cat News](https://news.example.org/a?b=1&c=2) or [x](javascript:alert(1)).")
-    spec, a = pet.toolbox.prepare("read_web_page", {"url": "example.com/cats", "start": "12"})
+    spec, a = pet.session.toolbox.prepare("read_web_page", {"url": "example.com/cats", "start": "12"})
     check("links in the chat are clickable (web addresses only); read_web_page asks first (ALWAYS: group 'web')",
           '<a href="https://news.example.org/a?b=1&amp;c=2"' in linked and "javascript" not in linked.split("<a")[-1][:40]
           and linked.count("<a ") == 1 and a["url"] == "https://example.com/cats" and a["start"] == 12
           and spec.confirm == "soft" and spec.group == "web" and spec.background, linked)
     m = pet.menu
-    m.items = pet._menu_items()
+    m.items = pet.menus.menu_items()
     m.expanded = {"settings", "set_model", "ext", "ext_anthropic"}
     m.u = 3
     w_, h_ = m._layout()
@@ -874,24 +890,24 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     pet._on_menu("ext:limit:anthropic:50000")
     pet._on_menu("ext:effort:low")
     pet._on_menu("ext:thinking")
-    check("menu: limit, effort and thinking change", pet._budget("anthropic").limit == 50000
+    check("menu: limit, effort and thinking change", pet.accounts.budget("anthropic").limit == 50000
           and saved.ext_settings["effort"] == "low" and saved.ext_settings["thinking"] is False)
     # a custom token limit (Token limit -> Custom...) ---------------------------------------------------
-    lim_kids = next(c for c in pet._provider_menu("anthropic").children if c.key == "ext_limit_anthropic").children
+    lim_kids = next(c for c in pet.provider_settings.provider_menu("anthropic").children if c.key == "ext_limit_anthropic").children
     pet._on_menu("ext:custom:anthropic")
-    dlg = pet._key_dialog
+    dlg = pet.provider_settings.key_dialog
     answers = []
     for text in ("lots", "500", "150M", "3.5M"):
         dlg.field.setText(text)
         dlg._save()
         answers.append(dlg.status.text() if dlg.save.isEnabled() else "ok")
-    lim_kids2 = next(c for c in pet._provider_menu("anthropic").children if c.key == "ext_limit_anthropic").children
+    lim_kids2 = next(c for c in pet.provider_settings.provider_menu("anthropic").children if c.key == "ext_limit_anthropic").children
     custom = next(c for c in lim_kids2 if c.key == "ext:custom:anthropic")
     check("Token limit: presets up to 100M, then Custom... - a typed limit: nonsense, too little and over 100M are "
           "refused in the dialog; 3.5M is kept and shown as 'Custom: 3.5M tokens'",
           [c.label for c in lim_kids][-2:] == ["100M tokens", "Custom..."] and "understand" in answers[0]
           and "at least 1k" in answers[1] and "100M" in answers[2] and answers[3] == "ok"
-          and pet._budget("anthropic").limit == 3_500_000 and pet._budget("anthropic").allowed() == 3_500_000
+          and pet.accounts.budget("anthropic").limit == 3_500_000 and pet.accounts.budget("anthropic").allowed() == 3_500_000
           and custom.checked and custom.label == "Custom: 3.5M tokens", str(answers))
     pet._on_menu("ext:thinking")
     pet._on_menu("model:anthropic:claude-opus-5-5")
@@ -899,20 +915,20 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
           pet.cfg.model == "anthropic:claude-opus-5-5" and X.label(pet.cfg.model) == "Claude Opus 5.5 (Anthropic)")
     # chatting until the limit -------------------------------------------------------------------------
     S["mode"] = "text"
-    pet._ext_p("anthropic").update(limit=1000, maximum=2.0, period="day")
+    pet.accounts.ext_p("anthropic").update(limit=1000, maximum=2.0, period="day")
     saved.ext_usage["anthropic"] = {}
-    pet._show_chat_quietly()
-    chat = pet.chat
+    pet.chat_ui.show_chat_quietly()
+    chat = pet.chat_ui.chat
 
     def say(text: str) -> None:
-        n = len(pet._popups)
-        pet._on_user_message(text)
-        wait(lambda: (pet.worker is None and not pet._task_active) or chat.choice.isVisible() or len(pet._popups) > n)
+        n = len(pet.popups.open)
+        pet.session.on_user_message(text)
+        wait(lambda: (pet.session.worker is None and not pet.session.task_active) or chat.choice.isVisible() or len(pet.popups.open) > n)
 
     say("hi")
-    used1 = pet._budget("anthropic").used()
+    used1 = pet.accounts.budget("anthropic").used()
     say("and again")
-    used2, card0 = pet._budget("anthropic").used(), chat.choice.isVisible()
+    used2, card0 = pet.accounts.budget("anthropic").used(), chat.choice.isVisible()
     say("a third time")
     card1 = chat.choice.isVisible()
     labels = [b_.text() for b_ in chat._choice_btns]
@@ -920,92 +936,92 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
           (used1, used2, card0) == (600, 1200, False) and card1 and labels == ["SWITCH MODEL", "RAISE TO 1.7K", "STOP"],
           f"{used1} {used2} {labels}")
     chat._choice_btns[1].click()
-    wait(lambda: not pet._task_active)
-    check("RAISE: the request goes on with the higher limit", pet._budget("anthropic").allowed() == 1700
-          and pet._budget("anthropic").used() == 1800, str((pet._budget("anthropic").allowed(),
-                                                            pet._budget("anthropic").used())))
+    wait(lambda: not pet.session.task_active)
+    check("RAISE: the request goes on with the higher limit", pet.accounts.budget("anthropic").allowed() == 1700
+          and pet.accounts.budget("anthropic").used() == 1800, str((pet.accounts.budget("anthropic").allowed(),
+                                                            pet.accounts.budget("anthropic").used())))
     say("more")
     labels = [b_.text() for b_ in chat._choice_btns] if chat.choice.isVisible() else []
     chat._choice_btns[1].click() if labels else None
-    wait(lambda: not pet._task_active)
+    wait(lambda: not pet.session.task_active)
     check("...asked again - raising goes up to the maximum (2k)", labels[1:2] == ["RAISE TO 2K"]
-          and pet._budget("anthropic").used() == 2400, str(labels))
-    n_pop = len(pet._popups)
+          and pet.accounts.budget("anthropic").used() == 2400, str(labels))
+    n_pop = len(pet.popups.open)
     say("even more")
-    wait(lambda: len(pet._popups) > n_pop)
-    pop = pet._popups[-1] if len(pet._popups) > n_pop else None
+    wait(lambda: len(pet.popups.open) > n_pop)
+    pop = pet.popups.open[-1] if len(pet.popups.open) > n_pop else None
     text = pop.text.text() if pop is not None else ""
     check("all tokens used: a popup says when the limit resets", pop is not None and pop.title == "All tokens used"
           and "resets" in text and "tomorrow at 00:00" in text, text[:160])
     if pop is not None:
         pop._finish(False)
-    wait(lambda: not pet._task_active)
+    wait(lambda: not pet.session.task_active)
     # switching model from the card ---------------------------------------------------------------------
     saved.ext_usage["anthropic"] = {"start": X.period_start("day", datetime.now()).timestamp(), "used": 1000,
                                     "allowed": 1000}
-    pet.chat_model = None
-    pet._on_user_message("switch please")
+    pet.chat_state.chat_model = None
+    pet.session.on_user_message("switch please")
     wait(lambda: chat.choice.isVisible())
     chat._choice_btns[0].click()
     shown = pet.model_menu.isVisible()
     keys = [it.key for it in pet.model_menu.items]
     n0 = len(S["bodies"])
-    pet._ext_p("anthropic")["limit"] = 0                # (the other model: no limit for the test)
-    pet._on_model_menu("chatmodel:anthropic:claude-haiku-5-5")
-    wait(lambda: not pet._task_active)
+    pet.accounts.ext_p("anthropic")["limit"] = 0                # (the other model: no limit for the test)
+    pet.model_choice.on_model_menu("chatmodel:anthropic:claude-haiku-5-5")
+    wait(lambda: not pet.session.task_active)
     check("SWITCH MODEL: the model menu (with the Claude models) - picking one goes on with it",
           shown and "chatmodels_anthropic" in keys and len(S["bodies"]) == n0 + 1
           and S["bodies"][-1]["model"] == "claude-haiku-5-5", str(keys))
     pet.model_menu.close()
     # a provider's rate limit ------------------------------------------------------------------------------
     S["mode"] = "rate"
-    n_pop = len(pet._popups)
-    pet._on_user_message("hello?")
-    wait(lambda: len(pet._popups) > n_pop)
-    pop = pet._popups[-1] if len(pet._popups) > n_pop else None
+    n_pop = len(pet.popups.open)
+    pet.session.on_user_message("hello?")
+    wait(lambda: len(pet.popups.open) > n_pop)
+    pop = pet.popups.open[-1] if len(pet.popups.open) > n_pop else None
     text = pop.text.text() if pop is not None else ""
     check("the provider's rate limit: a popup with when it lifts", pop is not None and pop.title == "Rate limit reached"
           and "lifts" in text and "today at" in text, text[:160])
     if pop is not None:
         pop._finish(False)
-    wait(lambda: not pet._task_active)
+    wait(lambda: not pet.session.task_active)
     # context windows in the app -----------------------------------------------------------------------------
-    local, default = pet.chat_model, pet.cfg.model
-    pet.chat_model, pet.cfg.model = None, "qwen3.5:9b"
-    b_local = pet._ctx_budget()
-    pet.chat_model, pet.cfg.model = "anthropic:claude-haiku-5-5", default
-    b_claude = pet._ctx_budget()
-    pet._ext_p("anthropic")["limit"] = 0
+    local, default = pet.chat_state.chat_model, pet.cfg.model
+    pet.chat_state.chat_model, pet.cfg.model = None, "qwen3.5:9b"
+    b_local = pet.session._ctx_budget()
+    pet.chat_state.chat_model, pet.cfg.model = "anthropic:claude-haiku-5-5", default
+    b_claude = pet.session._ctx_budget()
+    pet.accounts.ext_p("anthropic")["limit"] = 0
     S["mode"] = "too_long_once"
     n0 = len(S["bodies"])
     say("summarize everything we did")
     reply = next((mm.text for mm in reversed(chat.msgs) if mm.role == "cat"), "")
-    learned = (pet._ext_p("anthropic").get("ctx_learned") or {}).get("claude-haiku-5-5", 0)
+    learned = (pet.accounts.ext_p("anthropic").get("ctx_learned") or {}).get("claude-haiku-5-5", 0)
     noted = any("shortened the older parts" in mm.text for mm in chat.msgs)
     check("Claude uses its own window (968k), local models keep num_ctx; 'too long' -> a smaller budget is kept for "
           "that model and the request is sent again, shortened",
           b_local == pet.cfg.num_ctx and b_claude == 968_000 and len(S["bodies"]) == n0 + 2 and "Hello" in reply
-          and X.MIN_BUDGET <= learned < 968_000 and pet._ctx_budget() == learned and noted,
+          and X.MIN_BUDGET <= learned < 968_000 and pet.session._ctx_budget() == learned and noted,
           f"{b_local} {b_claude} bodies+{len(S['bodies']) - n0} learned={learned} reply={reply[:40]!r}")
     S["mode"] = "too_long"
     n0 = len(S["bodies"])
     say("and again")
     err = next((mm.text for mm in reversed(chat.msgs) if mm.role == "error"), "")
     check("...still too long after two shorter tries: the chat says so (new chat)",
-          len(S["bodies"]) == n0 + 3 and "longer than" in err and not pet._task_active, err[:120])
+          len(S["bodies"]) == n0 + 3 and "longer than" in err and not pet.session.task_active, err[:120])
     S["mode"] = "text"
-    pet._ext_p("anthropic").pop("ctx_learned", None)
-    pet.chat_model = local
+    pet.accounts.ext_p("anthropic").pop("ctx_learned", None)
+    pet.chat_state.chat_model = local
     # Sign in with ChatGPT from the menu (the browser is faked) ------------------------------------------------
     import webbrowser
     webbrowser.open = lambda url, *a, **k: threading.Thread(target=lambda: requests.get(url, timeout=10),
                                                             daemon=True).start()
     pet.creds.set("chatgpt", None)
-    pet._ext_p("openai").pop("auth", None)
+    pet.accounts.ext_p("openai").pop("auth", None)
     S["refuse_codes"] = 1
-    n_pop = len(pet._popups)
-    pet._chatgpt_start()
-    wait_pop = pet._popups[-1] if len(pet._popups) > n_pop else None
+    n_pop = len(pet.popups.open)
+    pet.provider_settings._browser_start("openai")
+    wait_pop = pet.popups.open[-1] if len(pet.popups.open) > n_pop else None
     seen: set[str] = set()
 
     def signed() -> bool:
@@ -1013,36 +1029,36 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
             seen.add(wait_pop.text.text())
         except (RuntimeError, AttributeError):
             pass
-        return pet._ext_auth("openai") == "chatgpt" and bool(pet._ext_models("openai"))
+        return pet.accounts.auth("openai") == "chatgpt" and bool(pet.accounts.models("openai"))
     wait(signed, 30)
     check("menu sign-in with ChatGPT: 'Finish in your browser' while it runs (and why it asks twice), then signed in",
           wait_pop is not None and wait_pop.title == "Finish in your browser" and any("One more step" in t for t in seen)
-          and pet._ext_auth("openai") == "chatgpt" and wait_pop not in pet._popups, f"{len(seen)} texts")
+          and pet.accounts.auth("openai") == "chatgpt" and wait_pop not in pet.popups.open, f"{len(seen)} texts")
     S["refuse_codes"] = 0
-    for p in list(pet._popups):
+    for p in list(pet.popups.open):
         try:
             p._finish(False)
         except RuntimeError:
             pass
     # START OVER while OpenAI shows an error page (which never comes back to the cat)
     pet.creds.set("chatgpt", None)
-    pet._ext_p("openai").pop("auth", None)
+    pet.accounts.ext_p("openai").pop("auth", None)
     S["error_page"] = True
-    n_auth, n_pop = len(S["authorize"]), len(pet._popups)
-    pet._chatgpt_start()
+    n_auth, n_pop = len(S["authorize"]), len(pet.popups.open)
+    pet.provider_settings._browser_start("openai")
     wait(lambda: len(S["authorize"]) > n_auth, 10)
-    first = pet._popups[-1] if len(pet._popups) > n_pop else None
+    first = pet.popups.open[-1] if len(pet.popups.open) > n_pop else None
     S["error_page"] = False
     if first is not None:
         first._finish(True)                             # START OVER
-    wait(lambda: pet._ext_auth("openai") == "chatgpt", 30)
+    wait(lambda: pet.accounts.auth("openai") == "chatgpt", 30)
     qs = S["authorize"][n_auth:]
-    left = [p.title for p in pet._popups if p.title in ("Finish in your browser", "Sign in with ChatGPT")]
+    left = [p.title for p in pet.popups.open if p.title in ("Finish in your browser", "Sign in with ChatGPT")]
     check("START OVER (OpenAI showed an error page): a fresh sign-in starts and finishes; no stray popups",
           first is not None and first.title == "Finish in your browser" and len(qs) == 2
-          and all(q["client_id"] == "dynamic_agent_client" for q in qs) and pet._ext_auth("openai") == "chatgpt"
+          and all(q["client_id"] == "dynamic_agent_client" for q in qs) and pet.accounts.auth("openai") == "chatgpt"
           and not left, f"{len(qs)} authorizations, left {left}")
-    for p in list(pet._popups):
+    for p in list(pet.popups.open):
         try:
             p._finish(False)
         except RuntimeError:
@@ -1050,19 +1066,19 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     # ChatGPT plan indicator --------------------------------------------------------------------------------
     pet.creds.set("chatgpt", {"client_id": "oaiapp_123", "access_token": "chatgpt-AT", "refresh_token": "R1",
                               "expires_at": time.time() + 3000})
-    pet._ext_p("openai")["auth"] = "chatgpt"
-    pet._ext_p("openai")["models"] = [{"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol"}]
-    pet._set_chat_model("openai:gpt-6.1-sol")
+    pet.accounts.ext_p("openai")["auth"] = "chatgpt"
+    pet.accounts.ext_p("openai")["models"] = [{"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol"}]
+    pet.model_choice.set_chat_model("openai:gpt-6.1-sol")
     wait(lambda: "Using ChatGPT plan" in chat.model_bar.text(), 10)
     check("a chat on the ChatGPT plan says so, with Manage usage; the model button shows the model",
           chat.model_bar.isVisible() and "Using ChatGPT plan" in chat.model_bar.text()
           and "chatgpt.com/settings/usage" in chat.model_bar.text() and chat.model_btn.text() == "GPT-6.1",
           chat.model_btn.text())
-    for p in list(pet._popups):
+    for p in list(pet.popups.open):
         try:
             p._finish(False)                         # (answered: the app forgets it too)
         except RuntimeError:
-            pet._popups.remove(p) if p in pet._popups else None
+            pet.popups.open.remove(p) if p in pet.popups.open else None
     chat.hide()
 
 

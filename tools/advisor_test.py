@@ -33,9 +33,8 @@ sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat import installer  # noqa: E402
-from pixelcat.desktop import hardware  # noqa: E402
-from pixelcat.desktop.hardware import Gpu, Hardware  # noqa: E402
+from pixelcat.adapters.windows import hardware, installer  # noqa: E402
+from pixelcat.adapters.windows.hardware import Gpu, Hardware  # noqa: E402
 from pixelcat.llm import models  # noqa: E402
 
 app = QApplication(sys.argv[:1])
@@ -160,7 +159,8 @@ def main() -> int:  # noqa: C901 - a linear test script
 def app_checks() -> None:
     from pixelcat import persistence
     from pixelcat.app import PixelCatApp
-    from pixelcat.desktop import win32
+    from pixelcat.bootstrap import build_platform, build_providers
+    from pixelcat.adapters.windows import win32
     from pixelcat.llm.model_status import ONLINE_ONLY
     from pixelcat.logsetup import setup_logging
     from pixelcat.settings import load_config
@@ -171,7 +171,8 @@ def app_checks() -> None:
     hardware._cached = weak
     cfg = load_config()
     cfg.ai_mode, cfg.preload_on_start = "online", False
-    pet = PixelCatApp(app, cfg, persistence.SavedState(autostart_asked=True), selftest=1)
+    pet = PixelCatApp(app, cfg, persistence.SavedState(autostart_asked=True), selftest=1, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
     pet.model_status.ensure(force=True)
     end = time.time() + 10
@@ -180,31 +181,31 @@ def app_checks() -> None:
         time.sleep(0.02)
     check("app, online mode: no local AI is started - the chat says how to connect one",
           pet.model_status.state == "online_only" and pet.model_status.banner() == ONLINE_ONLY)
-    pet._show_chat_quietly()
-    pet._on_user_message("hello")
-    check("...a message gets that hint instead of waiting for a local AI", pet.worker is None
-          and not pet._task_active and ONLINE_ONLY in pet.chat.msgs[-1].text)
-    items = {i.key: i for i in pet._menu_items()}
+    pet.chat_ui.show_chat_quietly()
+    pet.session.on_user_message("hello")
+    check("...a message gets that hint instead of waiting for a local AI", pet.session.worker is None
+          and not pet.session.task_active and ONLINE_ONLY in pet.chat_ui.chat.msgs[-1].text)
+    items = {i.key: i for i in pet.menus.menu_items()}
     ai = next(c for c in items["settings"].children if c.key == "set_model")
     notes = {c.key: c.note for c in ai.children}
     check("...the menu: External AI models marked BEST; the models too big for this PC marked so",
           notes.get("ext") == "BEST" and "TOO BIG" in notes["model:qwen3.5:35b-a3b"]
           and "BEST" not in notes["model:qwen3.5:0.8b"], str({k: v for k, v in notes.items() if "qwen3.5:3" in k}))
-    pet._set_default_model("qwen3.5:0.8b")
+    pet.model_choice.set_default_model("qwen3.5:0.8b")
     from pixelcat.settings import user_settings
     check("...picking a local model as the default switches back to a local AI",
           pet.cfg.ai_mode == "local" and user_settings().get("ai_mode") == "local")
-    pet.chat.hide()
-    pet.chat_model = None
+    pet.chat_ui.chat.hide()
+    pet.chat_state.chat_model = None
     pet.cfg.model = "qwen3.5:35b-a3b"
-    pet._too_big_said = False
-    n = len(pet.chat.msgs)
-    pet.open_chat()
-    said = [m.text for m in pet.chat.msgs[n:]]
+    pet.chat_ui._too_big_said = False
+    n = len(pet.chat_ui.chat.msgs)
+    pet.chat_ui.open_chat()
+    said = [m.text for m in pet.chat_ui.chat.msgs[n:]]
     check("a model too big for this PC: not loaded at start, and the chat says what suits it better",
-          pet._model_fit("qwen3.5:35b-a3b") == "too_big" and any("too big for this PC" in t for t in said),
+          pet.model_choice.model_fit("qwen3.5:35b-a3b") == "too_big" and any("too big for this PC" in t for t in said),
           said[-1][:80] if said else "")
-    pet.chat.hide()
+    pet.chat_ui.chat.hide()
 
 
 if __name__ == "__main__":

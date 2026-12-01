@@ -33,9 +33,9 @@ sys.path.insert(0, str(ROOT))
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from pixelcat import installer  # noqa: E402
-from pixelcat.desktop import win32  # noqa: E402
+from pixelcat.adapters.windows import installer, win32  # noqa: E402
 from pixelcat.llm.model_status import ModelStatus, model_on_disk, same_model  # noqa: E402
+from pixelcat.llm.qt_chat import QtNotifier  # noqa: E402
 from pixelcat.settings import Config  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -133,19 +133,30 @@ class Fake:
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
+NOTIFIERS: dict[int, QtNotifier] = {}
+
+
+def changed(st: ModelStatus):  # type: ignore[no-untyped-def]
+    """The status's ``changed`` signal (its QtNotifier)."""
+    return NOTIFIERS[id(st)].changed
+
+
 def status_for(fake: Fake | None, may: bool = False, finder=lambda: None, starter=lambda exe: None,
                port: int | None = None) -> tuple[ModelStatus, list[str]]:
     cfg = Config()
     cfg.model = "fakecat:7b"
     cfg.connect_timeout_s = 2
     cfg.ollama_url = f"http://127.0.0.1:{port or (fake.port if fake else 9)}"
-    st = ModelStatus(cfg, may_download=lambda: may, ollama_finder=finder, starter=starter)
+    notifier = QtNotifier()                        # (like the app: the status changes arrive as a Qt signal)
+    st = ModelStatus(cfg, may_download=lambda: may, ollama_finder=finder, starter=starter, notify=notifier.changed.emit)
+    NOTIFIERS[id(st)] = notifier
     seen: list[str] = []
-    st.changed.connect(lambda: seen.append(st.state) if not seen or seen[-1] != st.state else None)
+    changed(st).connect(lambda: seen.append(st.state) if not seen or seen[-1] != st.state else None)
     return st, seen
 
 
 def part_status() -> None:
+    from pixelcat.bootstrap import build_platform
     from pixelcat.ui.chat import ChatWindow
     from pixelcat.sprites.library import SpriteLibrary
 
@@ -154,8 +165,8 @@ def part_status() -> None:
     # downloaded, not loaded -> loading -> ready
     fake.present = {"fakecat:7b"}
     st, seen = status_for(fake)
-    chat = ChatWindow(SpriteLibrary("charcoal"))
-    st.changed.connect(lambda: chat.set_model_banner(st.banner()), Qt.ConnectionType.QueuedConnection)
+    chat = ChatWindow(SpriteLibrary("charcoal"), display=build_platform().display)
+    changed(st).connect(lambda: chat.set_model_banner(st.banner()), Qt.ConnectionType.QueuedConnection)
     st.ensure()
     pump(15, lambda: st.state == "loading" and not chat.model_bar.isHidden())   # (a cold first run is slow)
     shown = chat.model_bar.text() if not chat.model_bar.isHidden() else ""
@@ -182,7 +193,7 @@ def part_status() -> None:
     # missing, OK given -> download with progress -> load -> ready
     st, seen = status_for(fake, may=True)
     pct: list[str] = []
-    st.changed.connect(lambda: pct.append(st.banner() or "") if st.state == "downloading" else None,
+    changed(st).connect(lambda: pct.append(st.banner() or "") if st.state == "downloading" else None,
                        Qt.ConnectionType.DirectConnection)   # read at emit time, not when the GUI gets to it
     st.ensure()
     pump(20, lambda: st.state == "ready")
@@ -270,9 +281,11 @@ def part_installer() -> None:
     check("...the progress is shown, and the download is deleted afterwards",
           any("Downloading Ollama… 100%" in p for p in prog) and "Checking that it really comes from Ollama…" in prog
           and not tmp.exists(), prog[-1] if prog else "")
+    from pixelcat.bootstrap import build_platform
     from pixelcat.persistence import load_state
 
-    st = load_state(lay.data_dir)
+    plat = build_platform()
+    st = load_state(lay.data_dir, secrets=plat.secrets, marks=plat.save_marks)
     check("the user's OK to download the model is saved for the cat (in its protected save)",
           st.model_download_ok is True and (lay.data_dir / "save.dat").exists())
     check("no model setting is written: it is always qwen3.5:35b-a3b from the built-in config",
@@ -338,6 +351,8 @@ def part_real() -> None:
     import requests
 
     from pixelcat.app import PixelCatApp
+
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.persistence import SavedState
     from pixelcat.settings import load_config
 
@@ -345,11 +360,12 @@ def part_real() -> None:
     base = cfg.ollama_url.rstrip("/")
     requests.post(base + "/api/generate", json={"model": cfg.model, "keep_alive": 0}, timeout=60)   # unload
     pump(3)
-    pet = PixelCatApp(app, cfg, SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, cfg, SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
     t0 = time.time()
     pet.start(warm_model=True)
-    chat = pet._ensure_chat()                    # not shown on screen
+    chat = pet.chat_ui.ensure_chat()                    # not shown on screen
     pump(15, lambda: pet.model_status.state == "loading")
     text = chat.model_bar.text() if not chat.model_bar.isHidden() else ""
     check("real: shortly after the cat starts, the model loads; the chat says so", pet.model_status.state == "loading"

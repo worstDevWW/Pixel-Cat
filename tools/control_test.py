@@ -38,7 +38,7 @@ def main() -> int:
 
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import control, win32
+    from pixelcat.adapters.windows import control, win32
     from pixelcat.logsetup import setup_logging
 
     setup_logging(False)
@@ -46,14 +46,16 @@ def main() -> int:
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     from pixelcat.app import PixelCatApp
+    from pixelcat.bootstrap import build_platform, build_providers
     from pixelcat.llm.tools import ToolError
     from pixelcat.persistence import SavedState
     from pixelcat.settings import load_config
 
-    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
     pet.start()
-    tb = pet.toolbox
+    tb = pet.session.toolbox
 
     def pump(seconds: float, until=None) -> bool:  # type: ignore[no-untyped-def]
         end = time.time() + seconds
@@ -127,7 +129,7 @@ def main() -> int:
     _, _, info = run("system_info")
     check("system_info", "RAM:" in info and "CPU:" in info, info)
 
-    from pixelcat.desktop import inputs
+    from pixelcat.adapters.windows import inputs
     clip = app.clipboard()
     saved_clip = inputs.backup_clipboard()   # everything (text, images, files), restored right after
     run("copy_to_clipboard", text="meow test 123")
@@ -137,15 +139,15 @@ def main() -> int:
         inputs.write_clipboard(saved_clip, private=False)
 
     if "--chat" in sys.argv:
-        pet.open_chat()
-        chat = pet.chat
+        pet.chat_ui.open_chat()
+        chat = pet.chat_ui.chat
         assert chat is not None
 
         cards = [0]
 
         def converse(msg: str, approve: str = "yes", timeout: float = 150) -> list[str]:
             n0 = len(chat.msgs)
-            pet._on_user_message(msg)
+            pet.session.on_user_message(msg)
             end = time.time() + timeout
             while time.time() < end:
                 app.processEvents()
@@ -155,9 +157,9 @@ def main() -> int:
                     ok = "PixelCat test window" in text
                     print("  card:", text.replace("<b>", "").replace("</b>", "")[:140], "->", approve if ok else "no", flush=True)
                     chat._answer(approve if ok else "no")
-                if pet.worker is None and not chat._busy and chat._confirm_cb is None and not pet._pending_calls:
+                if pet.session.worker is None and not chat._busy and chat._confirm_cb is None and not pet.session._pending_calls:
                     pump(0.3)
-                    if pet.worker is None and not chat._busy:
+                    if pet.session.worker is None and not chat._busy:
                         break
                 time.sleep(0.02)
             return [f"{m.role}: {m.text}" for m in chat.msgs[n0:]]
@@ -173,7 +175,7 @@ def main() -> int:
         print("  chat:", out, flush=True)
         check("auto-approved action ran without a card", bool(win32.user32.IsIconic(hA))
               and any("auto-approved" in line for line in out))
-        pet.set_auto_mode(True)
+        pet.session.set_auto_mode(True)
         cards_before = cards[0]
         out = converse("Close the app window 'PixelCat test window A'.")
         print("  chat:", out, flush=True)
@@ -181,7 +183,7 @@ def main() -> int:
         check("auto mode: AI closed the test window", not win32.user32.IsWindow(hA))
         check("auto mode: no permission card was shown", cards[0] == cards_before
               and any("(auto)" in line for line in out), f"cards={cards[0] - cards_before}")
-        pet.set_auto_mode(False)
+        pet.session.set_auto_mode(False)
 
     try:
         helper.stdin.write("quit\n")

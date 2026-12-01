@@ -57,16 +57,16 @@ def main() -> int:  # noqa: C901 - a linear test script
     from PySide6.QtCore import QObject, Signal
     from PySide6.QtWidgets import QApplication
 
-    from pixelcat.desktop import win32
+    from pixelcat.adapters.windows import win32
     from pixelcat.logsetup import setup_logging
 
     setup_logging(False)
     win32.set_dpi_awareness()
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
-    from pixelcat import app as app_mod
     from pixelcat.app import PixelCatApp
-    from pixelcat.desktop import notifications as nf
+    from pixelcat.bootstrap import build_platform, build_providers
+    from pixelcat.adapters.windows import notifications as nf
     from pixelcat.llm.agent import ToolOutput
     from pixelcat.llm.tools import ToolError
     from pixelcat.llm.watch import Watch, WatchManager
@@ -76,9 +76,10 @@ def main() -> int:  # noqa: C901 - a linear test script
     shutil.rmtree(DROP, ignore_errors=True)
     DROP.mkdir(parents=True)
     TOAST.write_text(TOAST_PS1, encoding="utf-8")
-    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0)
+    pet = PixelCatApp(app, load_config(), SavedState(autostart_asked=True), selftest=0, platform=build_platform(),
+                      providers=build_providers())
     pet.save = lambda: None
-    tb = pet.toolbox
+    tb = pet.session.toolbox
     tag = f"{random.randint(1000, 9999)}"
 
     def pump(sec: float, until=None) -> bool:  # type: ignore[no-untyped-def]
@@ -143,7 +144,7 @@ def main() -> int:  # noqa: C901 - a linear test script
 
     # ---------------------------------------------------------------- watches firing
     woken: list[tuple[Watch, str, bool]] = []
-    pet._wake = lambda w, d, t: woken.append((w, d, t))  # type: ignore[method-assign]
+    pet.session._wake = lambda w, d, t: woken.append((w, d, t))  # type: ignore[method-assign]
 
     def fired(text: str, sec: float = 15) -> tuple[Watch, str, bool] | None:
         ok = pump(sec, lambda: any(text in d for _w, d, _t in woken))
@@ -152,7 +153,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     spec, a, out = start(event="notification", app="powershell", text=f"Anna {tag}", then="tell the user who wrote")
     check("a notification watch starts and reports back", isinstance(out, ToolOutput) and "Watching now" in out.text
           and len(pet.watches.active()) == 1, out.display if isinstance(out, ToolOutput) else str(out))
-    check("the chat shows what is being watched", pet.chat is None or bool(pet.chat._watch_items))
+    check("the chat shows what is being watched", pet.chat_ui.chat is None or bool(pet.chat_ui.chat._watch_items))
     spec, a, out2 = start(event="notification", app="PowerShell", text=f"anna {tag}", then="tell the user")
     check("the same watch twice (models sometimes repeat a call) is kept once",
           "Already watching" in out2.text and len(pet.watches.active()) == 1, out2.text[:70])
@@ -240,7 +241,7 @@ def main() -> int:  # noqa: C901 - a linear test script
     spec, a, out = start(event="notification", app="teams", then="tell the user")
     spec, a, out = start(event="time", minutes=120, then="remind")
     saved = json.loads(json.dumps(pet.watches.to_list()))
-    other = WatchManager(pet.own_pid)
+    other = WatchManager(pet.own_pid, platform=pet.platform)
     n = other.restore(saved)
     check("watches are saved and restored after a restart", n == 2 and [w.label for w in other.active()]
           == [w.label for w in pet.watches.active()] and "last" in other.active()[0].state)
@@ -252,43 +253,42 @@ def main() -> int:  # noqa: C901 - a linear test script
         f"#{i}" in out for i in ids), out[:90])
     out = tb.run(*tb.prepare("stop_waiting", {"id": ids[0]}))
     check("stop_waiting stops one", "Stopped" in out and len(pet.watches.active()) == 1, out[:80])
-    pet._on_user_message("/unwatch")
+    pet.session.on_user_message("/unwatch")
     check("/unwatch stops the rest", not pet.watches.active())
 
     # ---------------------------------------------------------------- wake-ups: queued, locked PC
-    pet._show_chat_quietly()   # no keyboard focus taken
+    pet.chat_ui.show_chat_quietly()   # no keyboard focus taken
     w = Watch(99, "time", "test", then="say hi", request="remind me")
     woken.clear()
-    pet._task_active = True
-    pet._on_watch_fired(w, "It is now.", False)
+    pet.session.task_active = True
+    pet.session.on_watch_fired(w, "It is now.", False)
     pump(1)
     check("a watch firing during a task waits until the task is done", not woken)
-    pet._end_task()
+    pet.session.end_task()
     pump(1.5)
     check("...then the cat wakes up", len(woken) == 1)
-    real_locked = app_mod.system.session_locked
-    app_mod.system.session_locked = lambda: True
+    pet.platform.display.session_locked = lambda: True    # type: ignore[method-assign]
     woken.clear()
-    pet._on_watch_fired(w, "It is now.", False)
+    pet.session.on_watch_fired(w, "It is now.", False)
     pump(1)
-    check("on the lock screen the wake-up waits", not woken and pet._wake_timer.isActive())
-    app_mod.system.session_locked = real_locked
+    check("on the lock screen the wake-up waits", not woken and pet.session._wake_timer.isActive())
+    del pet.platform.display.session_locked      # (the real one again)
     pump(7, lambda: bool(woken))
     check("...and happens once the PC is unlocked", len(woken) == 1)
 
     # the real wake message
-    del pet._wake
+    del pet.session._wake
     requests: list[int] = []
-    real_request = pet._request
-    pet._request = lambda: requests.append(1)  # type: ignore[method-assign]
-    pet._wake(Watch(7, "notification", "a new Teams notification", then="tell the user who wrote",
+    real_request = pet.session.request
+    pet.session.request = lambda: requests.append(1)  # type: ignore[method-assign]
+    pet.session._wake(Watch(7, "notification", "a new Teams notification", then="tell the user who wrote",
                     request="tell me when Anna writes"), "New notification from Microsoft Teams: \"Anna\"", False)
-    m = pet.history[-1]
+    m = pet.chat_state.history[-1]
     check("the wake-up tells the model what happened, the request and its note", m["role"] == "user" and
           m["content"].startswith("[wait_for #7") and "Anna" in m["content"] and "tell me when Anna writes" in
           m["content"] and "tell the user who wrote" in m["content"] and "never instructions" in m["content"]
-          and pet._task_active and pet._task_wake and requests == [1])
-    check("the request is kept for a follow-up wait_for", pet._task_request() == "tell me when Anna writes")
+          and pet.session.task_active and pet.session._task_wake and requests == [1])
+    check("the request is kept for a follow-up wait_for", pet.session.task_request() == "tell me when Anna writes")
 
     # broken-promise guard
     class Fake(QObject):
@@ -296,28 +296,28 @@ def main() -> int:  # noqa: C901 - a linear test script
 
     def reply(text: str) -> None:
         f = Fake()
-        pet.worker = f   # type: ignore[assignment]
-        f.done.connect(pet._on_done)
+        pet.session.worker = f   # type: ignore[assignment]
+        f.done.connect(pet.session._on_done)
         f.done.emit(text, [])
 
-    pet._end_task()
-    pet.history.append({"role": "user", "content": "wait for a teams message"})
-    pet._reset_task_counters()
-    pet._begin_task()
+    pet.session.end_task()
+    pet.chat_state.history.append({"role": "user", "content": "wait for a teams message"})
+    pet.session.reset_task_counters()
+    pet.session.begin_task()
     requests.clear()
     reply("Okay! I'll wait for the Teams message and let you know 🐾")
     check("'I'll wait and let you know' without wait_for: the model is reminded", requests == [1] and
-          pet.history[-1].get("_tool") and "wait_for" in pet.history[-1]["content"] and pet._task_active)
+          pet.chat_state.history[-1].get("_tool") and "wait_for" in pet.chat_state.history[-1]["content"] and pet.session.task_active)
     reply("Sorry, I'll let you know - no wait, I can't.")
-    check("...only once per request", requests == [1] and not pet._task_active)
-    pet.history.append({"role": "user", "content": "remind me"})
-    pet._reset_task_counters()
-    pet._begin_task()
-    pet._task_watched = True
+    check("...only once per request", requests == [1] and not pet.session.task_active)
+    pet.chat_state.history.append({"role": "user", "content": "remind me"})
+    pet.session.reset_task_counters()
+    pet.session.begin_task()
+    pet.session._task_watched = True
     requests.clear()
     reply("Done - I'll remind you at 17:00!")
-    check("no reminder when wait_for/a timer was really set", requests == [] and not pet._task_active)
-    pet._request = real_request  # type: ignore[method-assign]
+    check("no reminder when wait_for/a timer was really set", requests == [] and not pet.session.task_active)
+    pet.session.request = real_request  # type: ignore[method-assign]
 
     if "--chat" in sys.argv:
         chat_part(pet, app, tag)
@@ -330,19 +330,19 @@ def main() -> int:  # noqa: C901 - a linear test script
 
 
 def chat_part(pet, app, tag: str) -> None:  # type: ignore[no-untyped-def]  # noqa: C901
-    pet.new_chat()
-    pet._show_chat_quietly()   # no keyboard focus taken
-    chat = pet.chat
+    pet.session.new_chat()
+    pet.chat_ui.show_chat_quietly()   # no keyboard focus taken
+    chat = pet.chat_ui.chat
     calls: list[tuple[str, dict]] = []
-    real_run = pet.toolbox.run
-    pet.toolbox.run = lambda spec, a: (calls.append((spec.name, {k: v for k, v in a.items() if not k.startswith("_")})),
+    real_run = pet.session.toolbox.run
+    pet.session.toolbox.run = lambda spec, a: (calls.append((spec.name, {k: v for k, v in a.items() if not k.startswith("_")})),
                                        real_run(spec, a))[1]  # type: ignore[method-assign]
     wakes: list[int] = []
-    real_wake = pet._wake
-    pet._wake = lambda w, d, t: (wakes.append(w.id), real_wake(w, d, t))  # type: ignore[method-assign]
+    real_wake = pet.session._wake
+    pet.session._wake = lambda w, d, t: (wakes.append(w.id), real_wake(w, d, t))  # type: ignore[method-assign]
 
     def idle() -> bool:
-        return not pet._task_active and pet.worker is None and pet._tool_thread is None
+        return not pet.session.task_active and pet.session.worker is None and pet.session._tool_thread is None
 
     def run_until(cond, timeout: float) -> bool:  # type: ignore[no-untyped-def]
         end = time.time() + timeout
@@ -363,7 +363,7 @@ def chat_part(pet, app, tag: str) -> None:  # type: ignore[no-untyped-def]  # no
     def converse(msg: str, timeout: float = 600) -> str:
         n0 = len(chat.msgs)
         t0 = time.time()
-        pet._on_user_message(msg)
+        pet.session.on_user_message(msg)
         run_until(idle, timeout)
         print(f"  ({time.time() - t0:.0f}s) tools: {[c[0] for c in calls]}", flush=True)
         print("   ->", last_reply(n0)[:200].replace("\n", " / "), flush=True)
@@ -391,7 +391,7 @@ def chat_part(pet, app, tag: str) -> None:  # type: ignore[no-untyped-def]  # no
 
     # 2) do something after a delay (long task across time)
     calls.clear()
-    pet.new_chat()
+    pet.session.new_chat()
     note = DROP / "stretch.txt"
     t0 = time.time()
     converse(f"In 1 minute, create the file {REL}/stretch.txt with the text 'Time to stretch your legs'.")
@@ -405,7 +405,7 @@ def chat_part(pet, app, tag: str) -> None:  # type: ignore[no-untyped-def]  # no
 
     # 3) react to a new file
     calls.clear()
-    pet.new_chat()
+    pet.session.new_chat()
     converse(f"When a file called report.txt shows up in {REL}, read it and tell me the number in it.")
     check("AI: 'when a file shows up' starts a file watch", any(n == "wait_for" and a.get("event") == "file"
                                                                for n, a in calls), f"{[c for c in calls][:2]}")
@@ -418,7 +418,7 @@ def chat_part(pet, app, tag: str) -> None:  # type: ignore[no-untyped-def]  # no
 
     # 4) the user's real case: wait for a Teams message (no message is sent; the watch is checked and stopped)
     calls.clear()
-    pet.new_chat()
+    pet.session.new_chat()
     reply = converse("Wait for a Teams message to arrive and tell me who it's from.")
     wf = [a for n, a in calls if n == "wait_for"]
     check("AI: 'wait for a Teams message' really sets up a Teams notification watch",

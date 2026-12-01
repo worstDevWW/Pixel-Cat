@@ -129,6 +129,7 @@ class Config:
     pixel_scale_override: float = 0.0  # >0 forces a pixel scale, ignoring DPI
     allow_start_menu_apps: bool = True  # open_app may launch any Start-menu shortcut (confirmed)
     search_url: str = "https://www.bing.com/search?q={q}"
+    update_feed_url: str = ""          # macOS self-update: another release feed ("" = the build's / the default)
     auto_mode_max_actions: int = 6     # auto mode: actions per message before it asks again
     auto_mode_max_close: int = 3       # auto mode: closing more windows than this still asks
     # Apps the chat may launch (name -> command list). Whitelist, no shell.
