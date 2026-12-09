@@ -57,9 +57,11 @@ class Watch:
     gone: bool = False         # window_text: wait until the text is gone
     path: str = ""             # file kind
     at: float = 0.0            # time kind: when (epoch seconds)
-    until: float = 0.0         # give up at (epoch seconds)
+    until: float = 0.0         # give up at (epoch seconds; 0 = never - a long-term task's watch)
     started: float = field(default_factory=time.time)
     state: dict[str, Any] = field(default_factory=dict)   # baseline (JSON-safe)
+    task: int = 0              # a long-term task's watch (tasks.py) - not one of wait_for's
+    phase: str = ""            # a task's hidden step before it can fire again ("reset")
 
     def to_dict(self) -> dict[str, Any]:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "state"}
@@ -326,6 +328,11 @@ class WatchManager(QObject):
 
     # ------------------------------------------------------------------ list
     def active(self) -> list[Watch]:
+        """wait_for's watches (what the chat shows; long-term tasks' watches are not in it)."""
+        with self._lock:
+            return [w for w in self._watches if not w.task]
+
+    def all(self) -> list[Watch]:
         with self._lock:
             return list(self._watches)
 
@@ -349,24 +356,32 @@ class WatchManager(QObject):
 
     def add(self, w: Watch) -> None:
         with self._lock:
-            if len(self._watches) >= MAX_ACTIVE:
+            if not w.task and sum(1 for x in self._watches if not x.task) >= MAX_ACTIVE:
                 raise WatchError(f"I'm already watching {MAX_ACTIVE} things - stop one first (stop_waiting)")
             self._watches.append(w)
             self._next_id = max(self._next_id, w.id + 1)
-        log.info("watch #%d started: %s", w.id, w.short())
+        log.info("watch #%d started: %s", w.id, w.short() if not w.task else w.label)
         self._ensure_thread()
         self.changed.emit()
 
     def cancel(self, wid: int | None = None) -> list[Watch]:
-        """Stop watch ``wid`` (None = all).  Returns the stopped ones."""
+        """Stop wait_for's watch ``wid`` (None = all of them).  Returns the stopped ones."""
         with self._lock:
-            gone = [w for w in self._watches if wid is None or w.id == wid]
+            gone = [w for w in self._watches if not w.task and (wid is None or w.id == wid)]
             self._watches = [w for w in self._watches if w not in gone]
         for w in gone:
             log.info("watch #%d stopped: %s", w.id, w.label)
         if gone:
             self.changed.emit()
         return gone
+
+    def cancel_task(self, tid: int) -> None:
+        """Stop a long-term task's watch."""
+        with self._lock:
+            gone = [w for w in self._watches if w.task == tid]
+            self._watches = [w for w in self._watches if w not in gone]
+        if gone:
+            self.changed.emit()
 
     def restore(self, items: list[dict[str, Any]]) -> int:
         """Watches saved before the cat was closed.  Notifications that arrived meanwhile still count."""
@@ -389,7 +404,7 @@ class WatchManager(QObject):
         return n
 
     def to_list(self) -> list[dict[str, Any]]:
-        return [w.to_dict() for w in self.active()]
+        return [w.to_dict() for w in self.all()]
 
     def stop(self) -> None:
         self._stop.set()
@@ -403,7 +418,7 @@ class WatchManager(QObject):
 
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
-            for w in self.active():
+            for w in self.all():
                 now = time.time()
                 if now < w.state.get("_next", 0):
                     continue
@@ -422,12 +437,12 @@ class WatchManager(QObject):
                     detail = f"I had to stop watching - checking kept failing ({exc})."
                 if detail:
                     self._fire(w, detail, False)
-                elif w.kind != "time" and now >= w.until:
+                elif w.kind != "time" and w.until and now >= w.until:
                     hours = (w.until - w.started) / 3600
                     span = (f"{hours:.1f} hours" if hours >= 1 else f"{hours * 60:.0f} minutes" if hours * 60 >= 1
                             else "less than a minute")
                     self._fire(w, f"It did NOT happen - I gave up after {span} (at {datetime.now():%H:%M}).", True)
-            if not self.active():
+            if not self.all():
                 return     # the thread ends when there is nothing to watch
 
     def _fire(self, w: Watch, detail: str, timed_out: bool) -> None:

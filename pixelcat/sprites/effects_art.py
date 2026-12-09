@@ -112,6 +112,15 @@ _GLYPHS = {
 ICONS: dict[str, list[str]] = {
     "pause": ["       ", " ww ww ", " ww ww ", " ww ww ", " ww ww ", " ww ww ", "       "],
     "play": ["  w    ", "  ww   ", "  www  ", "  wwww ", "  www  ", "  ww   ", "  w    "],
+    # the chat's music player
+    "prev": ["w    w ", "w   ww ", "w  www ", "w wwww ", "w  www ", "w   ww ", "w    w "],
+    "next": [" w    w", " ww   w", " www  w", " wwww w", " www  w", " ww   w", " w    w"],
+    "shuffle_on": ["    e  ", "ee eeee", "  e  e ", "   e   ", "  e  e ", "ee eeee", "    e  "],
+    "shuffle_off": ["    g  ", "gg gggg", "  g  g ", "   g   ", "  g  g ", "gg gggg", "    g  "],
+    "repeat_on": ["    e  ", "eeeeee ", "e   e  ", "e     e", "  e   e", " eeeeee", "  e    "],
+    "repeat_one": ["    e  ", "eeeeee ", "e   e  ", "e  y  e", "  e   e", " eeeeee", "  e    "],
+    "repeat_off": ["    g  ", "gggggg ", "g   g  ", "g     g", "  g   g", " gggggg", "  g    "],
+    "music": ["   nnnn", "   nnnn", "   n  n", "   n  n", " nnn nnn", "nnnnnnnn", " nn  nn "],
     "chat": [" wwwww ", "wwwwwww", "wkwkwkw", "wwwwwww", " wwwww ", " ww    ", " w     "],
     "fish": ["       ", "  ff  f", " ffffff", "fkfffff", " FFFFFF", "  FF  F", "       "],
     "yarn": ["  mmm  ", " mMmmm ", "mmmMmmm", "mmmmMmm", "mmMmmmm", " mmmmM ", "  mmm M"],
@@ -132,9 +141,23 @@ ICONS: dict[str, list[str]] = {
     "plus": ["   w   ", "   w   ", "   w   ", "wwwwwww", "   w   ", "   w   ", "   w   "],
     "close": ["w     w", " w   w ", "  w w  ", "   w   ", "  w w  ", " w   w ", "w     w"],
     "history": ["  www  ", " w   w ", "w  w  w", "w  ww w", "w     w", " w   w ", "  www  "],   # chat: saved chats
+    "ghost_on": ["  www  ", " wwwww ", " wkwkw ", " wwwww ", " wwwww ", " wwwww ", " w w w "],  # chat: background mode
+    "ghost_off": ["  ggg  ", " ggggg ", " gkgkg ", " ggggg ", " ggggg ", " ggggg ", " g g g "],
+    "menu": ["       ", "wwwwwww", "       ", "wwwwwww", "       ", "wwwwwww", "       "],      # chat: the hamburger
+    "minimize": ["       ", "       ", "       ", "       ", "       ", "wwwwwww", "wwwwwww"],  # chat: minimize
+    "compose": ["     ww", "    www", "   www ", "  www  ", " www   ", "ww     ", "w      "],  # chat: new chat
+    "stop": ["       ", " wwwww ", " wwwww ", " wwwww ", " wwwww ", " wwwww ", "       "],      # chat: stop the cat
     "full": ["wwwwwww", "wwwwwww", "w     w", "w     w", "w     w", "w     w", "wwwwwww"],      # chat: fullscreen
     "unfull": ["  wwwww", "  wwwww", "wwwww w", "wwwww w", "w   www", "w   w  ", "wwwww  "],     # ...and back
     "send": ["w      ", "ww     ", "wwww   ", "wwwwww ", "wwww   ", "ww     ", "w      "],
+    "plug": [" G   G ", " G   G ", "yyyyyyy", "yyyyyyy", " yyyyy ", "  yyy  ", "   G   "],     # connections (MCP)
+    "book": ["BBBBBB ", "BwwwwBB", "BBBBBBB", "BwwwwBB", "BBBBBBB", "BwwwwBB", "BBBBBB "],     # skills
+    "calendar": ["r r r r", "rrrrrrr", "wwwwwww", "wkwkwkw", "wwwwwww", "wkwkwww", "wwwwwww"],  # long-term tasks
+    "folder_on": ["       ", "yyy    ", "yyyyyyy", "yyyyyyy", "yyyyyyy", "yyyyyyy", "       "],  # chat: work mode
+    "folder_off": ["       ", "ggg    ", "ggggggg", "g     g", "g     g", "ggggggg", "       "],
+    "vm": ["wwwwwww", "wBBBBBw", "wBeBBBw", "wBBBBBw", "wwwwwww", "   w   ", " wwwww "],          # the cat's VM
+    "usage": ["       ", "     w ", "     w ", "   w w ", "   w w ", " w w w ", " w w w "],      # chat: usage
+    "usage_hot": ["       ", "     a ", "     a ", "   y a ", "   y a ", " e y a ", " e y a "],  # ...almost full
     "dot": ["       ", "       ", "  www  ", "  www  ", "  www  ", "       ", "       "],
     "radio_off": ["  ggg  ", " ggggg ", "ggwwwgg", "ggwwwgg", "ggwwwgg", " ggggg ", "  ggg  "],
     "radio_on": ["  eee  ", " eeeee ", "eeeweee", "eewwwee", "eeeweee", " eeeee ", "  eee  "],

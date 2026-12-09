@@ -29,6 +29,7 @@ SETUP = ROOT / "dist" / "PixelCat-Setup.exe"
 os.environ["PIXELCAT_TEST_ROOT"] = str(TEST)
 os.environ["PIXELCAT_INSTANCE"] = "_installtest"
 os.environ["APPDATA"] = str(TEST / "AppData")       # the test cats' memory and logs stay in here
+os.environ["PIXELCAT_NO_ADMIN"] = "1"               # (never Windows' admin prompt - e.g. installing VirtualBox)
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
 sys.path.insert(0, str(ROOT))
 
@@ -197,7 +198,18 @@ def window_flow(lay) -> bool:  # type: ignore[no-untyped-def]
 
     w = installer.InstallerWindow("install", lay, SETUP, sprites)
     w.box.setChecked(True)
-    ok_install = press_until_done(w) and lay.exe.is_file() and lay.start_link.exists() and bool(
+    asked = True
+    if w.vplan is not None and w.vplan.possible:        # a VM chosen: written for the cat to set up - no admin prompt
+        w.vm_combo.setCurrentIndex(0)
+        ok_install = press_until_done(w)
+        vm_cfg = json.loads((lay.data_dir / "config.json").read_text(encoding="utf-8")).get("vm", {}) \
+            if (lay.data_dir / "config.json").exists() else {}
+        asked = ok_install and (w.vplan.choice in ("keep", "none") or (
+            vm_cfg.get("vbox_setup") is True and "sets up its VM" in w.status.text()))
+        print(f"  window: a VM chosen - the cat sets it up when it starts (no admin prompt in Setup): {asked}", flush=True)
+    else:
+        ok_install = press_until_done(w)
+    ok_install = ok_install and asked and lay.exe.is_file() and lay.start_link.exists() and bool(
         lay.desktop_link and lay.desktop_link.exists()) and w.ok.text() == "START PIXEL CAT"
     w.deleteLater()
     u = installer.InstallerWindow("uninstall", lay, SETUP, sprites)

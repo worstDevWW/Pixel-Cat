@@ -361,6 +361,8 @@ class OpenAIWorker(ExternalWorker):
         total = int(u.get("total_tokens") or (int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)))
         if total:
             self.used.emit("openai", total)
+        if int(u.get("input_tokens") or 0):
+            self.context.emit(int(u["input_tokens"]))
 
 
 def _output_text(r: dict[str, Any]) -> str:

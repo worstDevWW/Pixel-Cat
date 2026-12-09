@@ -195,8 +195,10 @@ def main() -> int:
         fake_cursor[0] = None
         pet._on_menu("chat")
         check("chat window opens", pet.chat is not None and pet.chat.isVisible())
-        ex = win32.get_exstyle(int(pet.chat.winId()))
-        check("chat not in taskbar", bool(ex & win32.WS_EX_TOOLWINDOW), hex(ex))
+        hwnd = int(pet.chat.winId())
+        ex, style = win32.get_exstyle(hwnd), win32.get_style(hwnd)
+        check("the chat is an app window: in the taskbar, and it can be minimized",
+              not ex & win32.WS_EX_TOOLWINDOW and bool(style & win32.WS_MINIMIZEBOX), f"{hex(ex)} {hex(style)}")
         pet.chat.add("user", "show me python hello world")
         pet.chat.add("cat", "Mrrrow~ here you go (=^･ω･^=)\n```python\nprint('hello world')\n```\nPurrr ✨")
         pet.chat.ask_confirm("open the app 'notepad'?", lambda ans: check("confirm callback delivers answer", ans == "no"),
@@ -205,7 +207,7 @@ def main() -> int:
     def s_chat_shot() -> None:
         pet.chat.grab().save(str(OUT / "chat.png"))
         pet.chat._answer("no")
-        # New chat: click the + in the title bar
+        # New chat: click the pencil in the title bar
         pet.history.extend([{"role": "user", "content": "old question"}, {"role": "assistant", "content": "old answer"}])
         r = pet.chat._new_rect()
         pt = QPointF(r.center().x(), r.center().y())
@@ -214,6 +216,19 @@ def main() -> int:
         QApplication.sendEvent(pet.chat, ev)
         check("new chat clears the conversation", pet.history == [] and len(pet.chat.msgs) == 1
               and pet.chat.msgs[0].role == "cat", f"history={len(pet.history)} msgs={len(pet.chat.msgs)}")
+        r = pet.chat._min_rect()
+        pt = QPointF(r.center().x(), r.center().y())
+        QApplication.sendEvent(pet.chat, QMouseEvent(QMouseEvent.Type.MouseButtonPress, pt, pet.chat.mapToGlobal(pt),
+                                                     Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                                                     Qt.KeyboardModifier.NoModifier))
+        QApplication.processEvents()
+        mini = pet.chat.isMinimized() and bool(win32.user32.IsIconic(int(pet.chat.winId())))
+        geo = pet.chat.geometry()
+        pet._on_menu("chat")
+        QApplication.processEvents()
+        check("the minimize button minimizes it (taskbar); opening the chat brings it back where it was",
+              mini and pet.chat.isVisible() and not pet.chat.isMinimized() and pet.chat.geometry() == geo,
+              f"minimized={mini} {pet.chat.geometry()} vs {geo}")
 
     def s_cpu_start() -> None:
         pet.brain.set_state(pet.brain.state.__class__.LOAFING, travel=False)

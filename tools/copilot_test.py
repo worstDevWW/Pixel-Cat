@@ -156,9 +156,9 @@ PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAh
 
 def run_worker(chat, history: list, model: str = "fake-model", think: bool = True, effort: str = "medium",
                timeout: float = 60.0, info: dict | None = None, cancel_after: float | None = None,
-               web: bool = False, on_perm=None) -> dict:
+               web: bool = False, on_perm=None, tools: list | None = None) -> dict:
     out: dict = {"tokens": [], "thinking": 0, "done": None, "failed": None, "used": [], "credits": []}
-    w = CC.CopilotWorker(model, chat, history, "You are Pixel, a test cat.", TOOLS, think, effort,
+    w = CC.CopilotWorker(model, chat, history, "You are Pixel, a test cat.", tools or TOOLS, think, effort,
                          X.MemoryCredentials({}), "key", info if info is not None else
                          next((m for m in MODELS if m["id"] == model), {}))
     w.web = web
@@ -239,6 +239,17 @@ def main() -> int:  # noqa: C901 - a linear test script
           told.startswith("(Earlier in this chat") and "User: hi" in told and "You: Meow!" in told
           and "[result of get_time] 12:00" in told and told.endswith("(Now:)\nand now?"), told.replace("\n", " | "))
     check("...just a new message stays as it is", CC.compose([{"role": "user", "content": "hello"}]) == "hello")
+    long_chat = [m for i in range(400) for m in ({"role": "user", "content": f"step {i} " + "x" * 300},
+                                                 {"role": "assistant", "content": f"done {i}"})]
+    long_chat.append({"role": "user", "content": "go on"})
+    big, small = CC.compose(long_chat, 1_000_000), CC.compose(long_chat, 0)
+    check("a fresh session (another model, a reopened chat): the earlier chat fills up to half the model's window - "
+          "1M tokens keeps all 400 steps, an unknown window (128k) still far more than before",
+          "step 0 " in big and "step 399 " in big and big.endswith("(Now:)\ngo on") and len(small) > 100_000
+          and "step 399 " in small, f"{len(big)} / {len(small)} characters")
+    check("Copilot's context window: the model's own (1M for a 1M model), unknown -> 128k - never the local num_ctx",
+          X.max_input("copilot", "claude-sonnet-5.5", {"context": 1_000_000}) == 1_000_000
+          and X.max_input("copilot", "x", {}) == 128_000)
 
     # sign in with GitHub (device flow) ------------------------------------------------------------------
     GS.CLIENT_ID = ""
@@ -334,6 +345,48 @@ def main() -> int:  # noqa: C901 - a linear test script
           out["done"] == ("4", []) and b4.get("model") == "think-model" and "never mind, tell a joke" in
           " ".join(user_texts(b4)) and chat.effort == "high", f"{b4.get('model')} {chat.effort} {b4.get('reasoning_effort')}")
     hist.append({"role": "assistant", "content": "4"})
+
+    # a picture the user attached (the chat's + button) goes with the message, as a picture
+    hist.append({"role": "user", "content": "what's in it?\n\n[Attached picture: dot.png]", "images": [PNG]})
+    S["script"] = [reply("A tiny dot.")]
+    n0 = len(S["bodies"])
+    out = run_worker(chat, hist)
+    b5 = S["bodies"][-1] if len(S["bodies"]) > n0 else {}
+    last = next((m for m in reversed(b5.get("messages", [])) if m.get("role") == "user"), {})
+    upic = isinstance(last.get("content"), list) and any(isinstance(p, dict) and p.get("type") == "image_url"
+                                                          for p in last["content"])
+    check("a picture the user attached goes to the model as a picture, with the message",
+          out["done"] == ("A tiny dot.", []) and upic and "what's in it?" in (user_texts(b5) or [""])[-1]
+          and "couldn't be sent" not in (user_texts(b5) or [""])[-1],
+          f"{out['done'] or out['failed']} {str(last.get('content'))[:160]}")
+    hist.append({"role": "assistant", "content": "A tiny dot."})
+
+    # the cat's tools for connections and long-term tasks, as the app builds them: the runtime takes
+    # their schemas, and the model's calls (a connection's arguments as JSON text) come back intact
+    from pixelcat.llm.tools import AppHooks, ToolBox
+    from pixelcat.settings import load_config
+
+    box = ToolBox(load_config(), AppHooks(lambda a: "", lambda s, label: "", lambda: "", lambda t: ""))
+    new = [box.specs[n].schema() for n in ("connection_tools", "use_connection", "create_task", "list_tasks",
+                                           "change_task", "use_skill", "read_skill_file")]
+    chat3 = CC.CopilotChat()
+    hist3: list = [{"role": "user", "content": "every weekday at 9 open my GitHub issues"}]
+    S["script"] = [reply("On it.", [("c1", "use_connection", {"connection": "github", "tool": "list_issues",
+                                                                "arguments": '{"owner": "me", "repo": "cat"}'}),
+                                    ("c2", "create_task", {"title": "Issues", "instruction": "List my open issues",
+                                                           "when": "schedule", "time": "09:00", "days": "weekdays",
+                                                           "repeat": True, "every_minutes": 0})])]
+    n0 = len(S["bodies"])
+    out = run_worker(chat3, hist3, tools=new)
+    b6 = S["bodies"][-1] if len(S["bodies"]) > n0 else {}
+    offered = sorted(t["function"]["name"] for t in b6.get("tools", []))
+    calls = out["done"][1] if out["done"] else []
+    check("the tools for connections, skills and long-term tasks: the runtime takes their schemas; the calls come "
+          "back with their arguments (a connection's as JSON text)",
+          offered == sorted(s["function"]["name"] for s in new) and [c["name"] for c in calls]
+          == ["use_connection", "create_task"] and calls[0]["arguments"].get("arguments") == '{"owner": "me", "repo": '
+          '"cat"}' and calls[1]["arguments"].get("days") == "weekdays", f"{offered} {calls}")
+    chat3.close()
 
     # errors
     kinds = []

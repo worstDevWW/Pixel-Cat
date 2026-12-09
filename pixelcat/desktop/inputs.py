@@ -16,7 +16,7 @@ import threading
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from . import win32
 
@@ -159,7 +159,12 @@ def _unicode_input(code_unit: int, up: bool) -> INPUT:
     return inp
 
 
+last_own_input = 0.0               # time.monotonic() of the last input we sent (the VM agent tells it from the user's)
+
+
 def _send(inputs: list[INPUT]) -> int:
+    global last_own_input
+    last_own_input = time.monotonic()
     if not inputs:
         return 0
     arr = (INPUT * len(inputs))(*inputs)
@@ -507,6 +512,132 @@ def pinch(x: int, y: int, start: float, end: float, seconds: float = 0.5,
     return touch(frames, seconds, cancel)
 
 
+# ------------------------------------------------------------------ the cat's own pen
+# A synthetic pen (Windows 10 1809+): a pointer of the cat's own.  It never moves or holds the
+# mouse pointer, and the keyboard stays the user's.  Like a real pen it acts on the window that is
+# on top at its spot - so every point is checked first (``on_target``) and the caller puts the
+# window on top meanwhile (background.floated).
+PT_PEN = 3
+POINTER_FEEDBACK_NONE = 3
+PEN_MASK_PRESSURE = 0x1
+POINTER_MOD_SHIFT, POINTER_MOD_CTRL = 0x4, 0x8
+
+
+class POINTER_PEN_INFO(ctypes.Structure):
+    _fields_ = [("pointerInfo", POINTER_INFO), ("penFlags", ctypes.c_uint32), ("penMask", ctypes.c_uint32),
+                ("pressure", ctypes.c_uint32), ("rotation", ctypes.c_uint32), ("tiltX", ctypes.c_int32),
+                ("tiltY", ctypes.c_int32)]
+
+
+class _PointerUnion(ctypes.Union):
+    _fields_ = [("touchInfo", POINTER_TOUCH_INFO), ("penInfo", POINTER_PEN_INFO)]
+
+
+class POINTER_TYPE_INFO(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_uint32), ("u", _PointerUnion)]
+
+
+_pen_dev: int | None = None
+_pen_lock = threading.Lock()
+
+
+def pen_available() -> bool:
+    global _pen_dev
+    with _pen_lock:
+        if _pen_dev is None:
+            try:
+                u32.CreateSyntheticPointerDevice.argtypes = [ctypes.c_uint32, ctypes.c_ulong, ctypes.c_uint32]
+                u32.CreateSyntheticPointerDevice.restype = ctypes.c_void_p
+                u32.InjectSyntheticPointerInput.argtypes = [ctypes.c_void_p, ctypes.POINTER(POINTER_TYPE_INFO),
+                                                            ctypes.c_uint32]
+                u32.InjectSyntheticPointerInput.restype = wintypes.BOOL
+                _pen_dev = int(u32.CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) or 0)
+            except (AttributeError, OSError):
+                _pen_dev = 0
+        return bool(_pen_dev)
+
+
+def _pen(x: int, y: int, flags: int, mods: int = 0) -> bool:
+    info = POINTER_TYPE_INFO()
+    info.type = PT_PEN
+    pi = info.penInfo.pointerInfo
+    pi.pointerType = PT_PEN
+    pi.pointerFlags = flags
+    pi.ptPixelLocation = wintypes.POINT(int(x), int(y))
+    pi.dwKeyStates = mods
+    info.penInfo.penMask = PEN_MASK_PRESSURE
+    info.penInfo.pressure = 512 if flags & POINTER_FLAG_INCONTACT else 0
+    return bool(u32.InjectSyntheticPointerInput(_pen_dev, ctypes.byref(info), 1))
+
+
+def pen_path(points: list[tuple[int, int]], seconds: float = 0.6, cancel: threading.Event | None = None,
+             on_target: Callable[[int, int], bool] | None = None, contact: bool = True, hold: float = 0.0,
+             keys: list[int] | None = None, at_end: Callable[[], Any] | None = None) -> str:
+    """The cat's pen: in range at the first point, (touching down,) through the other points,
+    (lifted,) out of range.  ``contact`` False: it only hovers.  ``hold``: seconds it stays at the
+    first point (a long press / a hover).  ``at_end`` runs before it leaves (a picture while it
+    hovers).  Returns "" when done, "cancel", "away" (a point wasn't on the window meant - it
+    stopped there; at the first point nothing happened), or "failed" (Windows refused)."""
+    if not points or not pen_available():
+        return "failed"
+    ok = on_target or (lambda _x, _y: True)
+    mods = (POINTER_MOD_SHIFT if 0x10 in (keys or []) else 0) | (POINTER_MOD_CTRL if 0x11 in (keys or []) else 0)
+    x0, y0 = points[0]
+    if not ok(x0, y0):
+        return "away"
+    contact_flags = POINTER_FLAG_INCONTACT if contact else 0
+    with _pen_lock:
+        if not _pen(x0, y0, POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE, mods):
+            return "failed"
+        down, why, last = False, "", (x0, y0)
+        try:
+            time.sleep(0.03)
+            if contact:
+                down = _pen(x0, y0, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN, mods)
+                if not down:
+                    why = "failed"
+            if not why and not _wait(max(0.04, hold), cancel):
+                why = "cancel"
+            if not why and len(points) > 1:
+                start = time.perf_counter()
+                for x, y, at in _route(points, seconds):
+                    if cancel is not None and cancel.is_set():
+                        why = "cancel"
+                        break
+                    wait = start + at - time.perf_counter()
+                    if wait > 0:
+                        time.sleep(wait)
+                    if not ok(x, y):
+                        why = "away"
+                        break
+                    if not _pen(x, y, POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE | contact_flags, mods):
+                        why = "failed"
+                        break
+                    last = (x, y)
+                time.sleep(0.04)
+            if at_end is not None and not why:
+                at_end()
+        finally:
+            if down:
+                _pen(*last, POINTER_FLAG_INRANGE | POINTER_FLAG_UP, mods)    # (the pen is always lifted)
+                time.sleep(0.02)
+            _pen(*last, POINTER_FLAG_UPDATE)                                    # (out of range: it leaves)
+    return why
+
+
+def pen_tap(x: int, y: int, count: int = 1, on_target: Callable[[int, int], bool] | None = None,
+            keys: list[int] | None = None, cancel: threading.Event | None = None) -> str:
+    """Tap with the cat's pen (a left click); ``count`` 2 = a double tap."""
+    for n in range(max(1, count)):
+        why = pen_path([(x, y)], 0.0, cancel, on_target, keys=keys)
+        if why:
+            return why
+        if n < count - 1:
+            time.sleep(0.06)
+    return ""
+
+
 # ------------------------------------------------------------------ windows / focus
 def root_of(hwnd: int) -> int:
     return int(u32.GetAncestor(hwnd, GA_ROOT) or 0) if hwnd else 0
@@ -540,8 +671,9 @@ def is_foreground(hwnd: int) -> bool:
     return bool(fg) and same_app(fg, hwnd)
 
 
-def bring_to_front(hwnd: int, timeout: float = 1.5) -> bool:
-    """Make ``hwnd`` the active window (restoring it if minimised)."""
+def bring_to_front(hwnd: int, timeout: float = 1.5, eager: bool = False) -> bool:
+    """Make ``hwnd`` the active window (restoring it if minimised).  ``eager``: borrow the active app's
+    input queue right away (to take the front back from an app that grabbed it - no waiting)."""
     if u32.IsHungAppWindow(hwnd):
         raise RuntimeError("that app is not responding right now")
     if u32.IsIconic(hwnd):
@@ -555,7 +687,7 @@ def bring_to_front(hwnd: int, timeout: float = 1.5) -> bool:
     while time.time() < end:
         if int(u32.GetForegroundWindow() or 0) == hwnd:
             return True
-        if not tried_attach and time.time() > end - timeout + 0.25:
+        if not tried_attach and (eager or time.time() > end - timeout + 0.25):
             # Windows only lets the active app hand over focus; borrow its input queue briefly.
             tried_attach = True
             fg = int(u32.GetForegroundWindow() or 0)

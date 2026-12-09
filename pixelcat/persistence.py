@@ -42,7 +42,8 @@ REG_PATH = (r"Software\PixelCatInstallTest\ProtectedSaves" if os.environ.get("PI
             else r"Software\PixelCat\ProtectedSaves")
 
 # Progress that an export carries.  Not: chat permissions, auto mode, watches, window
-# position, first-run questions - an imported file must never switch those on.
+# position, first-run questions, connections, skills, long-term tasks - an imported file must
+# never switch those on.
 PROGRESS_FIELDS = ("xp", "skin", "hat", "best_round", "game_best", "game_plays", "tutorials_seen", "fish_book",
                    "pets", "feeds", "plays", "ui_style", "ui_accent", "ui_size", "ui_font")
 
@@ -88,6 +89,11 @@ class SavedState:
     cat_name: str = ""                       # Settings -> Name... ("" = no name of its own)
     chat_size: list[float] = field(default_factory=list)          # the chat window's size in art pixels (w, h)
     chat_full: bool = False                  # the chat fills its screen
+    chat_panels: bool = True                 # a wide chat shows its side panels (music, usage, the workspace's files)
+    background_mode: bool = False            # the chat's AI works without the user's mouse and keyboard
+    connections: list[dict[str, Any]] = field(default_factory=list)  # MCP servers (secrets: keys.dat)
+    skills_off: list[str] = field(default_factory=list)              # skills the user switched off
+    tasks: list[dict[str, Any]] = field(default_factory=list)        # long-term tasks (tasks.py)
 
 
 # ------------------------------------------------------------------ checking what was read
@@ -121,13 +127,18 @@ def _from_dict(data: Any, only: tuple[str, ...] | None = None) -> SavedState:
     for name in ("game_best", "fish_book", "ext_settings", "ext_usage"):
         if not isinstance(getattr(st, name), dict):
             setattr(st, name, getattr(fresh, name))
-    for name in ("tutorials_seen", "auto_approved_tools", "watches", "chat_size"):
+    for name in ("tutorials_seen", "auto_approved_tools", "watches", "chat_size", "connections", "skills_off", "tasks"):
         if not isinstance(getattr(st, name), list):
             setattr(st, name, [])
     for name in ("skin", "hat", "ui_style", "ui_accent", "ui_size", "ui_font", "cat_name"):
         if not isinstance(getattr(st, name), str):
             setattr(st, name, getattr(fresh, name))
     st.chat_full = st.chat_full is True
+    st.chat_panels = st.chat_panels is not False
+    st.background_mode = st.background_mode is True
+    st.connections = [d for d in st.connections if isinstance(d, dict)]
+    st.tasks = [d for d in st.tasks if isinstance(d, dict)]
+    st.skills_off = [str(s) for s in st.skills_off if isinstance(s, str)]
     for name in ("pets", "feeds", "plays", "best_round"):
         setattr(st, name, _int(getattr(st, name)))
     plays = st.game_plays if isinstance(st.game_plays, dict) else {}

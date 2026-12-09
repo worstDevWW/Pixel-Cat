@@ -1,11 +1,13 @@
-"""Direct file access for the chat: read, edit and create text files.
+"""Direct file access for the chat: read, edit, create, move and delete files.
 
 Working on the file itself is far more reliable than steering an editor with clicks
 and keys (the way a developer - or Claude - edits code).  Guard rails:
 * Only inside the allowed folders (config ``allowed_roots``: Desktop, Documents,
-  Downloads, Pictures, Music, Videos, PixelCat Notes - the user's *real* folders).
+  Downloads, Pictures, Music, Videos, PixelCat Notes - the user's *real* folders) and the
+  chat's workspace (work mode).
 * Only text files; programs and system files (.exe, .bat, .ps1, .reg, ...) are never written.
-* Every change first saves a backup copy in %APPDATA%/PixelCat/backups (newest 100 kept).
+* Every change first saves a backup copy in %APPDATA%/PixelCat/backups (newest 100 kept) -
+  also of a file or folder before it's deleted.
 * Encoding (UTF-8 with/without BOM, UTF-16, ANSI) and line endings are kept as they were.
 * Edits are exact replacements (old -> new); the file is read back to check the result.
 """
@@ -13,6 +15,7 @@ from __future__ import annotations
 
 import codecs
 import logging
+import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
@@ -79,17 +82,43 @@ def write_text(tf: TextFile, text: str) -> None:
 
 
 def backup(path: Path) -> Path:
+    """A copy of a file - or a whole folder - in %APPDATA%/PixelCat/backups (the newest 100 kept)."""
     folder = paths.data_dir() / "backups"
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / f"{datetime.now():%Y%m%d_%H%M%S}_{path.name}"
-    shutil.copy2(path, dest)
+    n = 2
+    while dest.exists():
+        dest = folder / f"{datetime.now():%Y%m%d_%H%M%S}_{n}_{path.name}"
+        n += 1
+    if path.is_dir():
+        shutil.copytree(path, dest, symlinks=True)
+    else:
+        shutil.copy2(path, dest)
     old = sorted(folder.iterdir(), key=lambda p: p.stat().st_mtime)
     for p in old[:-100]:
         try:
-            p.unlink()
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
         except OSError:
             pass
     return dest
+
+
+def tree_size(path: Path, stop: int) -> tuple[int, int]:
+    """(bytes, files) of a folder - counting stops once it's more than ``stop`` bytes."""
+    total = count = 0
+    for d, _dirs, names in os.walk(path):
+        for n in names:
+            try:
+                total += (Path(d) / n).lstat().st_size
+            except OSError:
+                continue
+            count += 1
+            if total > stop:
+                return total, count
+    return total, count
 
 
 def check_writable_name(path: Path) -> None:

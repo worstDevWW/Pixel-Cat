@@ -332,12 +332,21 @@ def current_pid() -> int:
 
 
 WS_CAPTION = 0x00C00000
+WS_SYSMENU = 0x00080000
+WS_MINIMIZEBOX = 0x00020000
 
 
 def get_style(hwnd: int) -> int:
     if hasattr(user32, "GetWindowLongPtrW"):
         return int(user32.GetWindowLongPtrW(hwnd, GWL_STYLE))
     return int(user32.GetWindowLongW(hwnd, GWL_STYLE))
+
+
+def set_style(hwnd: int, value: int) -> None:
+    if hasattr(user32, "SetWindowLongPtrW"):
+        user32.SetWindowLongPtrW(hwnd, GWL_STYLE, value)
+    else:
+        user32.SetWindowLongW(hwnd, GWL_STYLE, value)
 
 
 def window_dpi(hwnd: int) -> int:

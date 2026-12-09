@@ -91,6 +91,7 @@ OPENAI_INPUT = {
     "o1-preview": 95_232,
 }
 OPENAI_UNKNOWN = 272_000             # a model that isn't listed above (a "too long" answer makes it smaller)
+COPILOT_WINDOW = 128_000             # a Copilot model whose window its list doesn't say (the runtime keeps the context)
 MIN_BUDGET = 16_000
 
 
@@ -114,8 +115,11 @@ def openai_input(model: str) -> int | None:
 
 def max_input(provider: str, model: str, info: dict[str, Any]) -> int:
     """The most one request to this model may hold, in tokens: its own context window without the
-    room for the reply.  ``info`` is the model list's entry (``context``: the window it reported)."""
+    room for the reply.  ``info`` is the model list's entry (``context``: the window it reported).
+    Copilot: the model's whole window (the runtime keeps the conversation and sums it up itself)."""
     reported = int(info.get("context") or 0)
+    if provider == "copilot":
+        return max(MIN_BUDGET, reported or COPILOT_WINDOW)
     if provider == "anthropic":
         out = min(CLAUDE_MAX_OUT, int(info.get("max_tokens") or CLAUDE_MAX_OUT))
         return max(MIN_BUDGET, (reported or CLAUDE_WINDOW) - out)
@@ -243,6 +247,7 @@ class Credentials:
 
     def set(self, name: str, value: Any) -> None:
         with self._lock:
+            self._data = None                          # (read it again: another part may have written it meanwhile)
             data = self._load()
             if value is None:
                 data.pop(name, None)
@@ -322,8 +327,8 @@ def friendly(kind: str, detail: str, provider: str, model: str) -> str:
         return f"Mew... {detail[:200]} Connect {prov.brand} again in {where}."
     if kind == "too_long":
         name = NAMES.get(f"{provider}:{model}") or model
-        return (f"Our chat got longer than **{name}** can take, even shortened. Press ＋ (or Ctrl+N) for a fresh "
-                "chat 🐾")
+        return (f"Our chat got longer than **{name}** can take, even shortened. Start a fresh chat with the "
+                "pencil at the top (or Ctrl+N) 🐾")
     return f"Hiss... {prov.name} said:\n```text\n{detail[:300]}\n```"
 
 
@@ -468,13 +473,16 @@ class ExternalWorker(QThread):
     refused, truncated, model_gone, denied, busy, too_long, error.  ``used``: tokens this request
     used.  ``status``: what the model is doing meanwhile ("searching the web").
     ``raw``: the model's reply as the provider's own blocks (replayed unchanged next time).
-    ``web``: the provider's own web search may be used (Settings: Web search)."""
+    ``web``: the provider's own web search may be used (Settings: Web search).
+    ``context``: how many tokens the model read for its latest answer (the prompt: how full its
+    context window is)."""
 
     token = Signal(str)
     thinking = Signal(int)
     done = Signal(str, list)
     failed = Signal(str, str)
     used = Signal(str, int)
+    context = Signal(int)
     status = Signal(str)
 
     def __init__(self, provider: str, model: str, messages: list[dict[str, Any]],

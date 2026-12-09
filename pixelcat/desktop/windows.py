@@ -19,6 +19,12 @@ _IGNORED_CLASSES = {
     "ForegroundStaging", "MultitaskingViewFrame", "TaskListThumbnailWnd", "Windows.Internal.Shell.TabProxyWindow",
     "SysShadow", "tooltips_class32", "#32768", "Shell_InputSwitchTopLevelWindow", "IME", "MSCTFIME UI",
 }
+# the shell's own helpers that cover a whole monitor for a moment while the user switches apps (taskbar
+# thumbnails, peek, Alt+Tab, Task View, Start) - never a "fullscreen app"
+_SWITCHER_CLASSES = _IGNORED_CLASSES | {"LivePreview", "TaskSwitcherWnd", "TaskSwitcherOverlayWnd",
+                                        "Shell_LightDismissOverlay", "EdgeUiInputTopWndClass",
+                                        "ApplicationManager_ImmersiveShellWindow", "ImmersiveLauncher",
+                                        "ImmersiveSwitchList", "Windows.UI.Composition.DesktopWindowContentBridge"}
 MIN_W, MIN_H = 140, 70
 
 
@@ -119,12 +125,15 @@ def foreground_window() -> int:
 
 
 def is_fullscreen_window(hwnd: int, monitor_rect: tuple[int, int, int, int]) -> bool:
-    """True when ``hwnd`` covers its whole monitor (games, videos, slideshows)."""
+    """True when ``hwnd`` covers its whole monitor (games, videos, slideshows) - not the shell's own
+    windows that do so for a moment while the user switches apps, nor invisible / cloaked ones."""
     if not hwnd:
         return False
     try:
         cls = win32.class_name(hwnd)
-        if cls in ("Progman", "WorkerW", "Shell_TrayWnd"):
+        if cls in _SWITCHER_CLASSES:
+            return False
+        if not win32.user32.IsWindowVisible(hwnd) or win32.is_cloaked(hwnd):
             return False
         r = ctypes_rect(hwnd)
         if r is None:

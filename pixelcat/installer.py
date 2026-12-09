@@ -431,6 +431,139 @@ def _user_config(lay: Layout) -> dict[str, Any]:
         return {}
 
 
+@dataclass
+class VmPlan:
+    """The VM part of Setup: is this PC strong enough for the cat's own VM (VirtualBox), which size suits it -
+    or none (the cat works in background mode on the PC itself)."""
+    hw: Any
+    advice: Any                # vm.profiles.Advice
+    avail: Any                 # vm.vbox.VBoxAvailability
+    current: dict[str, Any]    # the user's VM settings now ({} on a new install)
+    reserved_gb: float = 0.0   # memory the local AI model keeps
+    choice: str = "none"       # "keep" | "none" | a profile key | "custom"
+    custom_gb: float = 6.0
+
+    @property
+    def possible(self) -> bool:
+        """A VM can run here: virtualization is on (VirtualBox is there, or the cat installs it)."""
+        return bool(self.avail.virtualization)
+
+    @property
+    def recommended(self) -> str:
+        return self.advice.profile if self.possible and self.advice.profile else "none"
+
+    def options(self) -> list[tuple[str, str]]:
+        from .vm import profiles
+
+        out: list[tuple[str, str]] = []
+        if self.current.get("enabled"):
+            out.append(("keep", "Keep my VM as it is"))
+        rec = self.recommended
+        if self.possible:
+            keys = ([rec] if rec in profiles.PROFILES else []) + [k for k in profiles.ORDER if k != rec]
+            for key in keys:
+                p = profiles.PROFILES[key]
+                tag = " (recommended)" if key == rec else {
+                    "tight": " (may slow this PC)", "too_much": " (too big for this PC)"}.get(
+                    profiles.fit(p.memory_mb, self.hw, self.reserved_gb).verdict, "")
+                out.append((key, f"VM: {p.label}{tag}"))
+            out.append(("custom", "VM: my own size…"))
+        out.append(("none", "No VM - background mode on this PC" + (" (recommended)" if rec == "none" else "")))
+        return out
+
+    def describe(self, key: str | None = None) -> str:
+        from .vm import profiles
+
+        key = key or self.choice
+        a = self.avail
+        if key == "keep":
+            return "Nothing changes."
+        if key == "none":
+            if not self.possible:
+                why = ("Virtualization is switched off in this PC's firmware (BIOS/UEFI), so no VM can run here.")
+            else:
+                why = self.advice.why if self.recommended == "none" else ""
+            return ((why + " ") if why else "") + ("The cat works in background mode on this PC: windows stay where "
+                                                   "they are, your mouse and keyboard stay yours.")
+        if key == "custom":
+            head = profiles.fit(int(self.custom_gb * 1024), self.hw, self.reserved_gb).message
+        else:
+            p = profiles.PROFILES.get(key)
+            if p is None:
+                return ""
+            head = self.advice.why if key == self.recommended else \
+                profiles.fit(p.memory_mb, self.hw, self.reserved_gb).message
+        parts = [head, "The cat gets its own computer - Linux (Ubuntu) in VirtualBox, free software - and works there: "
+                       "you can watch it live in the chat or open its window. It keeps its apps and files; every chat "
+                       "gets its own copy."]
+        if not a.installed:
+            who = ("Windows asks you for admin rights once" if a.can_elevate == "yes" else
+                   "it needs an admin's name and password once - on a work PC: your IT")
+            parts.append(f"After Setup the cat asks to install VirtualBox ({who}), then sets Ubuntu up by itself in "
+                         "the background (a 6 GB download, 20-60 minutes).")
+        else:
+            parts.append("After Setup the cat sets Ubuntu up by itself in the background (a 6 GB download, 20-60 "
+                         "minutes).")
+        parts.append("A Windows VM needs your own Windows license: Settings → Cat's VM.")
+        return " ".join(parts)
+
+    def settings(self) -> dict[str, Any] | None:
+        """What goes into config.json (None: nothing changes)."""
+        from .vm import profiles
+
+        if self.choice == "keep":
+            return None
+        out = {k: v for k, v in self.current.items() if k not in ("engine", "graphics")}   # (older versions' keys)
+        if self.choice == "none":
+            if not out.get("enabled"):
+                return None
+            out["enabled"] = False
+            return out
+        out.update(enabled=True, vbox_setup=True)
+        out["profile"] = "auto" if self.choice == self.recommended else self.choice
+        if self.choice == "custom":
+            out["memory_mb"] = max(profiles.MIN_MB, int(self.custom_gb * 1024))
+        return out
+
+
+def vm_plan(lay: Layout, hw: Any = None, reserved_gb: float = 0.0, avail: Any = None) -> VmPlan:
+    """Looks at the PC: would a VM suit it, which size, and can VirtualBox run here (or be installed)?"""
+    from .vm import profiles, vbox
+
+    if hw is None:
+        from .desktop.hardware import detect
+
+        hw = detect()
+    avail = avail if avail is not None else vbox.check()
+    cur = _user_config(lay).get("vm")
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    plan = VmPlan(hw, profiles.advise(hw, reserved_gb), avail, cur, reserved_gb)
+    if cur.get("enabled"):
+        plan.choice = "keep"
+    elif plan.recommended in profiles.PROFILES and (avail.installed or avail.can_elevate == "yes"):
+        plan.choice = plan.recommended       # (it sets itself up - installing VirtualBox is asked first)
+    else:
+        plan.choice = "none"
+    plan.custom_gb = max(profiles.MIN_MB / 1024, min(16.0, round(plan.advice.budget_gb)))
+    return plan
+
+
+def setup_vm(lay: Layout, plan: VmPlan, progress: Callable[[str], None]) -> str:
+    """Writes the VM settings - the cat sets its VM up when it starts.  Returns a note for the user."""
+    from .settings import save_user_settings
+
+    values = plan.settings()
+    if values is not None:
+        save_user_settings({"vm": values}, lay.data_dir)
+        log.info("VM settings: %s", values)
+    if plan.choice in ("keep", "none"):
+        return ""
+    progress("The cat's VM is chosen…")
+    return ("The cat sets up its VM when it starts: " + ("it asks to install VirtualBox (free), then " if not
+                                                          plan.avail.installed else "")
+            + "Ubuntu sets itself up in the background - meanwhile the cat works in background mode on this PC.")
+
+
 def ai_plan(lay: Layout, updating: bool | None = None) -> AiPlan:
     """What the AI part should do on this PC: looks at the hardware and recommends."""
     from .desktop.hardware import detect
@@ -612,6 +745,15 @@ def run_quiet(args: Any) -> int:
             except Exception as exc:  # noqa: BLE001 - the cat itself is installed
                 log.error("AI setup failed: %s", exc)
                 rc = 3
+    if getattr(args, "with_vm", False):                  # (asked for on the command line: a VM if the PC suits one)
+        try:
+            vp = vm_plan(lay)
+            if vp.choice != "keep":
+                vp.choice = vp.recommended               # (installing VirtualBox: the cat still asks when it starts)
+            log.info("VM: %s", setup_vm(lay, vp, log.info) or vp.describe())
+        except Exception as exc:  # noqa: BLE001 - the cat itself is installed
+            log.error("VM setup failed: %s", exc)
+            rc = rc or 4
     if getattr(args, "launch", False):
         launch(exe)
     return rc
@@ -642,7 +784,7 @@ def _make_window_class():  # type: ignore[no-untyped-def]
     from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent
     import html
 
-    from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+    from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout,
                                    QWidget)
 
     from .desktop.monitors import enumerate_monitors, primary
@@ -686,6 +828,30 @@ def _make_window_class():  # type: ignore[no-untyped-def]
             self.ai_note.setWordWrap(True)
             self.ai_note.setObjectName("status")
             self.plan = ai_plan(lay) if mode == "install" else None
+            # the cat's VM: recommended from the PC (or none), a size of one's own, or no VM
+            self.vm_title = QLabel()
+            self.vm_title.setWordWrap(True)
+            self.vm_title.setTextFormat(Qt.TextFormat.RichText)
+            self.vm_combo = QComboBox()
+            self.vm_combo.currentIndexChanged.connect(self._vm_changed)
+            self.vm_gb = QSpinBox()
+            self.vm_gb.setSuffix(" GB memory for the VM")
+            self.vm_gb.valueChanged.connect(self._vm_changed)
+            self.vm_note = QLabel()
+            self.vm_note.setWordWrap(True)
+            self.vm_note.setObjectName("status")
+            self.vplan: VmPlan | None = None
+            if mode == "install":
+                try:
+                    from .llm import models as _models
+
+                    m = _models.find(self.plan.model) if self.plan is not None and self.plan.choice != "online" else None
+                    self.vplan = vm_plan(lay, self.plan.hw if self.plan is not None else None,
+                                         float(m.ram_gb) if m is not None else 0.0)
+                    self.vm_gb.setRange(4, max(4, int(self.vplan.hw.ram_gb) - 4))
+                    self.vm_gb.setValue(int(self.vplan.custom_gb))
+                except Exception:  # noqa: BLE001 - Setup works without the VM part
+                    log.exception("couldn't check this PC for a VM")
             self._cancel_ev = threading.Event()
             self._progress = ""
             self._shown_progress = ""
@@ -715,6 +881,10 @@ def _make_window_class():  # type: ignore[no-untyped-def]
             lay_v.addWidget(self.ai_title)
             lay_v.addWidget(self.ai_combo)
             lay_v.addWidget(self.ai_note)
+            lay_v.addWidget(self.vm_title)
+            lay_v.addWidget(self.vm_combo)
+            lay_v.addWidget(self.vm_gb)
+            lay_v.addWidget(self.vm_note)
             lay_v.addWidget(self.status)
             lay_v.addLayout(buttons)
             self.setStyleSheet(
@@ -728,7 +898,10 @@ def _make_window_class():  # type: ignore[no-untyped-def]
                   f"padding:{u}px {2 * u}px; }}"
                 + f"QComboBox QAbstractItemView {{ background:{theme.current().field}; color:{theme.current().text};"
                   f" selection-background-color:{theme.current().accent}; font-family:'Segoe UI'; "
-                  f"font-size:{small_px}px; }}")
+                  f"font-size:{small_px}px; }}"
+                + f"QSpinBox {{ background:{theme.current().field}; color:{theme.current().text}; "
+                  f"border:{u}px solid {theme.current().ink}; font-family:'Segoe UI'; font-size:{small_px}px; "
+                  f"padding:{u}px {2 * u}px; }}")
             self.setFixedWidth(205 * u)
             self.old = installed_version(lay)
             self._welcome()
@@ -739,7 +912,7 @@ def _make_window_class():  # type: ignore[no-untyped-def]
 
         def _screen(self, pose: Pose, html: str, ok: str | None, cancel: str | None, box: str | None = None,
                     checked: bool = False, status: str = "",
-                    ai: tuple[str | None, bool, str] | None = None) -> None:
+                    ai: tuple[str | None, bool, str] | None = None, vm: bool = False) -> None:
             self._pose(pose)
             self.text.setText(html)
             self.box.setVisible(box is not None)
@@ -753,6 +926,10 @@ def _make_window_class():  # type: ignore[no-untyped-def]
             self.ai_combo.setVisible(bool(ai_choose))
             self.ai_note.setText(ai_note)
             self.ai_note.setVisible(bool(ai_note))
+            vm = vm and self.vplan is not None
+            for w in (self.vm_title, self.vm_combo, self.vm_note):
+                w.setVisible(vm)
+            self.vm_gb.setVisible(vm and self.vm_combo.currentData() == "custom")
             self.status.setText(status)
             self.status.setVisible(bool(status))
             for b, label in ((self.ok, ok), (self.cancel, cancel)):
@@ -812,11 +989,30 @@ def _make_window_class():  # type: ignore[no-untyped-def]
                         warn = (f"<br><span style='color:{muted}'>{cm.name} {cm.short}, which the cat uses now, is "
                                 "too big for this PC - that's what makes it lag.</span>")
                 ai = (f"<b>AI chat</b>{pc}{warn}", True, plan.describe(plan.choice))
+            vp = self.vplan
+            if vp is not None:
+                self.vm_combo.blockSignals(True)
+                self.vm_combo.clear()
+                for key, label in vp.options():
+                    self.vm_combo.addItem(label, key)
+                self.vm_combo.setCurrentIndex(max(0, self.vm_combo.findData(vp.choice)))
+                self.vm_combo.blockSignals(False)
+                self.vm_title.setText("<b>The cat's own VM</b> - for working in the background")
+                self.vm_note.setText(vp.describe(vp.choice))
             self._screen(Pose(body="sit", eyes="sparkle", mouth="smile"),
                          f"{head}<br>Just for you - no admin rights needed. You'll find it in the Start menu."
                          f"{where}", "INSTALL" if self.old is None else "UPDATE", "CANCEL",
                          "Put a shortcut on my desktop", desktop,
-                         "Your cat keeps its memory and settings." if self.old else "", ai)
+                         "Your cat keeps its memory and settings." if self.old else "", ai, vm=True)
+
+        def _vm_changed(self, _v: int = 0) -> None:
+            if self.vplan is None or self.layout() is None:
+                return
+            key = self.vm_combo.currentData() or "none"
+            self.vplan.custom_gb = float(self.vm_gb.value())
+            self.vm_note.setText(self.vplan.describe(key))
+            self.vm_gb.setVisible(key == "custom")
+            self._fit()
 
         def _ai_changed(self, _i: int) -> None:
             if self.plan is None:
@@ -892,12 +1088,21 @@ def _make_window_class():  # type: ignore[no-untyped-def]
                 return
             if self._busy:
                 return
+            if self.step == "confirm":
+                self._want_box = self.box.isChecked()
+                self._ai_choice = (self.ai_combo.currentData() or "none") if not self.ai_combo.isHidden() else "keep"
+                if self.plan is not None:
+                    self.plan.choose(self._ai_choice)
+                self._want_ai = self._ai_choice not in ("keep", "none")
+                if self.vplan is not None:
+                    vp = self.vplan
+                    vp.choice = (self.vm_combo.currentData() or "none") if not self.vm_combo.isHidden() else "keep"
+                    vp.custom_gb = float(self.vm_gb.value())
+            self._go()
+
+        def _go(self) -> None:
             self._busy = True
-            want_box = self.box.isChecked()
-            self._ai_choice = (self.ai_combo.currentData() or "none") if not self.ai_combo.isHidden() else "keep"
-            if self.plan is not None:
-                self.plan.choose(self._ai_choice)
-            self._want_ai = self._ai_choice not in ("keep", "none")
+            want_box = getattr(self, "_want_box", self.box.isChecked())
             self._working("Asking a running Pixel Cat to close…")
             self._in_background(lambda: system.close_running(10.0), lambda r: self._after_close(r, want_box))
 
@@ -916,8 +1121,19 @@ def _make_window_class():  # type: ignore[no-untyped-def]
 
         def _install_work(self, want_box: bool) -> str:
             install(self.lay, self.src, want_box)
-            if not (self._want_ai and self.plan is not None and self.plan.needed):
-                return ""
+            notes = []
+            if self._want_ai and self.plan is not None and self.plan.needed:
+                notes.append(self._ai_work())
+            if self.vplan is not None:
+                try:
+                    notes.append(setup_vm(self.lay, self.vplan, self._set_progress))
+                except Exception as exc:  # noqa: BLE001 - the cat itself is installed
+                    log.exception("VM setup failed")
+                    notes.append(f"The VM part didn't work: {exc}. Settings → Cat's VM tries again.")
+            return " ".join(n for n in notes if n)
+
+        def _ai_work(self) -> str:
+            assert self.plan is not None
             self._ai_running = True
             try:
                 return setup_ai(self.lay, self.plan, self._set_progress, self._cancel_ev)

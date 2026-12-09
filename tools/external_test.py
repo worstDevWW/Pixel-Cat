@@ -911,8 +911,24 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
 
     say("hi")
     used1 = pet._budget("anthropic").used()
+    items = {it.key: it for it in pet._usage_items()}
+    ctx, tok = items.get("usage:ctx"), items.get("usage:tok:anthropic")
+    check("the usage button: the context Claude really read (150 tokens of its window), what this chat used, "
+          "Claude's limit with a bar", ctx is not None and ctx.label.startswith("Context: 150 of ")
+          and ctx.bar is not None and items["usage:chat"].label == "This chat used 600 tokens"
+          and tok is not None and tok.label == "Claude: 600 of 1k tokens" and abs((tok.bar or 0) - 0.6) < 1e-6
+          and items["usage:model"].note == "ANTHROPIC", f"{ctx.label if ctx else None} | {tok.label if tok else None}")
     say("and again")
     used2, card0 = pet._budget("anthropic").used(), chat.choice.isVisible()
+    check("...at the limit the usage button turns orange and says why", chat._usage_hot
+          and "almost at a limit: Claude: 1.2k of 1k tokens" in chat.usage_btn.toolTip(), chat.usage_btn.toolTip())
+    real_popup = pet.chat_menu.popup_near
+    pet.chat_menu.popup_near = lambda *a, **k: None    # type: ignore[method-assign]  (not on screen)
+    pet._on_usage_menu("usage:limits")
+    check("...'Limits and sign-in…' opens the chat's menu at External AI models",
+          {"set_model", "ext"} <= pet.chat_menu.expanded)
+    pet.chat_menu.popup_near = real_popup                # type: ignore[method-assign]
+    pet.chat_menu.close()
     say("a third time")
     card1 = chat.choice.isVisible()
     labels = [b_.text() for b_ in chat._choice_btns]
@@ -975,6 +991,15 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     b_local = pet._ctx_budget()
     pet.chat_model, pet.cfg.model = "anthropic:claude-haiku-5-5", default
     b_claude = pet._ctx_budget()
+    pet._set_ext_models("copilot", [{"id": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "context": 1_000_000},
+                                    {"id": "old-list-model", "name": "Old"}])
+    pet._ctx_reloaded.add("copilot")                     # (no Copilot sign-in here: nothing to fetch again)
+    pet.chat_model = "copilot:claude-sonnet-5.5"
+    b_copilot = pet._ctx_budget()
+    w_unknown = pet._ctx_window("copilot:old-list-model")
+    pet.chat_model = "anthropic:claude-haiku-5-5"
+    check("Copilot: the model's own window (1M) - not the local models' num_ctx; a model whose window isn't known "
+          "yet: 128k", b_copilot == 1_000_000 and w_unknown == 128_000, f"{b_copilot} {w_unknown}")
     pet._ext_p("anthropic")["limit"] = 0
     S["mode"] = "too_long_once"
     n0 = len(S["bodies"])
@@ -1056,7 +1081,7 @@ def app_checks(creds) -> None:  # noqa: C901 - a linear test
     wait(lambda: "Using ChatGPT plan" in chat.model_bar.text(), 10)
     check("a chat on the ChatGPT plan says so, with Manage usage; the model button shows the model",
           chat.model_bar.isVisible() and "Using ChatGPT plan" in chat.model_bar.text()
-          and "chatgpt.com/settings/usage" in chat.model_bar.text() and chat.model_btn.text() == "GPT-6.1",
+          and "chatgpt.com/settings/usage" in chat.model_bar.text() and chat.model_btn.text() == "GPT-6.1 ▾",
           chat.model_btn.text())
     for p in list(pet._popups):
         try:

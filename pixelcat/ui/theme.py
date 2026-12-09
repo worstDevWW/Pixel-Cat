@@ -303,12 +303,47 @@ def chat_stylesheet(u: int, font_px: int) -> str:
     QPushButton#noBtn:hover {{ background: {s.paper}; }}
     QPushButton#modelBtn {{ background: {s.paper_dark}; color: {s.text}; font-weight: normal;
         padding: {u}px {2 * u}px; font-size: {max(9, int(font_px * 0.8))}px; }}
+    QFrame#composer {{ background: {s.field}; border: {u}px solid {s.ink}; {rad} }}
+    QFrame#composer[focus="true"] {{ border: {u}px solid {s.accent_dark}; }}
+    QPlainTextEdit#composerEdit {{
+        background: transparent; color: {s.text}; border: none; padding: 0;
+        font-family: 'Segoe UI', 'Segoe UI Emoji'; font-size: {font_px}px;
+        selection-background-color: {s.accent}; selection-color: {s.on_accent};
+    }}
+    QPushButton#toolBtn {{ background: transparent; border: none; padding: {u}px; }}
+    QPushButton#toolBtn:hover {{ background: {s.paper_dark}; }}
+    QPushButton#chipBtn, QPushButton#fileChip {{
+        background: {s.paper_dark}; color: {s.text}; font-family: 'Segoe UI', 'Segoe UI Emoji'; font-weight: normal;
+        font-size: {max(9, int(font_px * 0.8))}px; padding: {u}px {2 * u}px;
+    }}
+    QPushButton#chipBtn:hover, QPushButton#fileChip:hover {{ background: {s.paper}; }}
+    QPushButton#chipBtn:checked {{ background: {s.accent}; color: {s.on_accent}; }}
+    QPushButton#chipBtn:checked:hover {{ background: {s.accent_dark}; }}
+    QPushButton#sendBtn {{ padding: {u}px {2 * u}px; }}
+    QPushButton#sendBtn[busy="true"] {{ background: {s.accent_dark}; }}
     QScrollBar:vertical {{ background: {s.paper_dark}; width: {5 * u}px; margin: 0; border: none; }}
     QScrollBar::handle:vertical {{ background: {s.accent_dark}; min-height: {10 * u}px; border: {u}px solid {s.ink}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
     QLabel {{ color: {s.text}; }}
     QCheckBox {{ color: {s.text}; }}
+    QLabel#songTitle {{ color: {s.text}; font-family: 'Segoe UI', 'Segoe UI Emoji'; font-weight: bold;
+        font-size: {font_px}px; }}
+    QLabel#songSub {{ color: {s.muted}; font-family: 'Segoe UI', 'Segoe UI Emoji'; font-size: {max(9, int(font_px * 0.85))}px; }}
+    QLabel#sideText {{ color: {s.muted}; font-family: 'Segoe UI', 'Segoe UI Emoji'; font-size: {max(9, int(font_px * 0.85))}px; }}
+    QLabel#songArt {{ background: transparent; border: none; }}
+    QTreeView {{
+        background: {s.field}; color: {s.text}; border: none; outline: 0;
+        font-family: 'Segoe UI', 'Segoe UI Emoji'; font-size: {max(9, int(font_px * 0.9))}px;
+        selection-background-color: {s.accent}; selection-color: {s.on_accent};
+    }}
+    QTreeView::item {{ padding: {max(1, u // 2)}px 0; }}
+    QTreeView::item:hover {{ background: {s.paper_dark}; }}
+    QTreeView::item:selected {{ background: {s.accent}; color: {s.on_accent}; }}
+    QScrollBar:horizontal {{ background: {s.paper_dark}; height: {5 * u}px; margin: 0; border: none; }}
+    QScrollBar::handle:horizontal {{ background: {s.accent_dark}; min-width: {10 * u}px; border: {u}px solid {s.ink}; }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: none; }}
     """
 
 

@@ -119,6 +119,7 @@ class Config:
     think_max_tokens: int = 1500       # cap for one answer incl. thinking (runaway guard, then answers without)
     agent_max_steps: int = 100         # safety cap on tool rounds per message (it also stops when stuck)
     vision_max_px: int = 1600          # screenshots are scaled to this long side for the model
+    see_after_actions: bool = True     # click / type / keys / scroll return a fresh picture (no extra look round)
     vision_marks: bool = True          # draw numbered boxes on clickable elements
     vision_max_elements: int = 80
     read_max_elements: int = 150
@@ -149,6 +150,22 @@ class Config:
         "desktop", "documents", "downloads", "pictures", "music", "videos", "pixelcat_notes",
     ])
     tuning: Tuning = field(default_factory=Tuning)
+    vm: "VmConfig" = field(default_factory=lambda: VmConfig())
+
+
+@dataclass
+class VmConfig:
+    """The cat's VM (VirtualBox): Settings -> Cat's VM, or Setup."""
+    enabled: bool = False              # background work happens in the VM
+    profile: str = "auto"              # auto | low | medium | high | very_high | custom (vm/profiles.py)
+    memory_mb: int = 0                 # custom: memory for the VM
+    cpus: int = 0                      # cores for the VM (0: the profile's)
+    network: bool = True
+    clipboard: bool = False            # copy & paste between the PC and the VM
+    microphone: bool = False
+    view: str = "chat"                 # chat: a live picture in the chat | window: the VM's own window (taskbar)
+    fps: float = 0.0                   # live picture updates per second (0: the profile's)
+    vbox_setup: bool = False           # Setup chose a VM: the cat sets it up when it starts (VirtualBox, Ubuntu)
 
 
 def _merge_dataclass(obj: Any, data: dict[str, Any]) -> None:

@@ -1,4 +1,4 @@
-"""Saved chats (the chat's clock button, /history).
+"""Saved chats (the chat's menu -> Chat history, Ctrl+H, /history).
 
 Every conversation is kept in ``%APPDATA%\\PixelCat\\chats`` - the newest ``KEEP``, older ones
 are deleted - encrypted for this Windows account (DPAPI, like the save), so another account or
@@ -38,6 +38,10 @@ class ChatInfo:
     count: int                 # messages the user wrote
     model: str                 # the model it used last (a tag)
     find: str = ""             # lower-case text to search
+    tv: int = 0                # how its title was made (older index entries are titled again)
+
+
+TITLE_VERSION = 2              # 2: summed up (summarize) - 1/0: the first 60 characters
 
 
 def new_id() -> str:
@@ -45,14 +49,59 @@ def new_id() -> str:
 
 
 def _is_request(m: dict[str, Any]) -> bool:
-    return m.get("role") == "user" and not m.get("_tool") and not m.get("_wake")
+    return m.get("role") == "user" and not m.get("_tool") and (not m.get("_wake") or bool(m.get("_task")))
 
 
 def title_of(history: list[dict[str, Any]]) -> str:
-    """The first thing the user asked, shortened."""
+    """The first thing the user asked, summed up in a few words."""
     first = next((str(m.get("content") or "") for m in history if _is_request(m)), "")
-    line = " ".join(first.split())
-    return (line[:57].rstrip() + "…") if len(line) > 60 else (line or "(no text)")
+    return summarize(first)
+
+
+# greetings, request phrasing and filler at the start / end of a request - English and German
+_HEAD = re.compile(
+    r"^(?:(?:hey|hi|hello|hallo|hoi|servus|gr[üu]e?zi|moin|yo|ok(?:ay)?|so|well|alright|hmm+|please|pls|plz|bitte|"
+    r"kitty|cat|catty|pixel(?: cat)?|mieze|katze|dear)\b[\s,!.:;-]*"
+    r"|(?:can|could|would|will) (?:you|u)(?: please| pls| maybe)?\b\s*"
+    r"|i(?:'d| would) like (?:you )?to\b\s*|i (?:want|need)(?: you)? to\b\s*|i want you\b\s*|help me(?: to)?\b\s*"
+    r"|let'?s\b\s*|(?:kannst|k[öo]nntest|w[üu]rdest) du(?: mir)?(?: bitte| mal)?\b\s*|bitte\b\s*"
+    r"|ich (?:m[öo]chte|will|h[äa]tte gern(?:e)?),? dass du\b\s*|mach(?:e)? (?:mal|bitte)\b\s*)+", re.I)
+_TAIL = re.compile(r"(?:[\s,]*(?:please|pls|plz|for me|thanks?(?: you)?|thx|bitte|danke(?: dir)?|merci|"
+                   r"if you can|if possible|wenn du kannst|f[üu]r mich))+[\s.!?]*$", re.I)
+_SMALL_END = {"a", "an", "the", "and", "or", "to", "of", "with", "for", "in", "on", "at", "my", "your", "then", "so",
+              "und", "oder", "mit", "für", "im", "auf", "der", "die", "das", "den", "dem", "ein", "eine", "zu", "dann"}
+_QUESTION = re.compile(r"^(?:what|how|why|when|where|who|which|is|are|do|does|did|can|could|should|was|wie|wo|"
+                       r"warum|wann|wer|welche[rsn]?|ist|sind|kann|soll)\b", re.I)
+TITLE_MAX = 48
+
+
+def summarize(text: str, limit: int = TITLE_MAX) -> str:
+    """A short title for a request - no model needed: the first real sentence, without greetings,
+    "can you please" and the like, attachments or long links, cut at a word."""
+    text = re.split(r"\n\s*\n\[Attached ", str(text), maxsplit=1)[0]          # (attached files' contents)
+    text = re.sub(r"https?://(?:www\.)?([^/\s]+)\S*", r"\1", text)             # (a link: just its site)
+    text = re.sub(r"[`*_#>]+", " ", text)
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", text) if p.strip()]
+    best, question = "", False
+    for part in parts:
+        core = _TAIL.sub("", _HEAD.sub("", part.strip())).strip(" \t,;:-.!?")
+        if len(core.split()) >= 2 or (core and len(parts) == 1):
+            best, question = core, part.rstrip().endswith("?")
+            break
+        best = best or core
+    best = " ".join(best.split())
+    if not best:
+        line = " ".join(str(text).split())
+        line = (line[: limit - 1].rstrip() + "…") if len(line) > limit else line
+        return (line[0].upper() + line[1:]) if line else "(no text)"
+    if len(best) > limit:
+        words = best[: limit].split()[:-1] if " " in best[: limit] else [best[: limit - 1]]
+        while len(words) > 1 and words[-1].lower().strip(",") in _SMALL_END:
+            words.pop()
+        best = " ".join(words).rstrip(",;:-") + "…"
+    elif question and _QUESTION.match(best):
+        best += "?"
+    return best[0].upper() + best[1:]
 
 
 def clean_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -63,7 +112,8 @@ def clean_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         text = c.get("content")
         if isinstance(text, str):
             if m.get("images"):
-                text += " (a screenshot was here - not kept)"
+                text += (" (the attached picture isn't kept)" if c.get("role") == "user" and not c.get("_tool")
+                         else " (a screenshot was here - not kept)")
             if len(text) > MAX_TEXT:
                 text = text[:MAX_TEXT] + " ...(shortened)"
             c["content"] = text
@@ -115,7 +165,7 @@ class ChatStore:
                 items = [ChatInfo(**d) for d in self._read(path)]
             except Exception as exc:  # noqa: BLE001 - damaged: built again from the chats
                 log.warning("chat index unreadable (%s) - rebuilding it", exc)
-        if items is None:
+        if items is None or any(i.tv < TITLE_VERSION for i in items):
             items = self._rebuild()
         have = {p.stem for p in self.folder().glob("*.chat")}
         items = [i for i in items if i.id in have]
@@ -142,15 +192,17 @@ class ChatStore:
     def _info(chat: dict[str, Any]) -> ChatInfo:
         msgs = chat.get("msgs") or []
         find = " ".join(str(t) for r, t in msgs if r in ("user", "cat")).lower()[:FIND_CHARS]
-        return ChatInfo(str(chat["id"]), str(chat.get("title") or "(no text)"), float(chat.get("created") or 0),
+        title = str(chat.get("title") or "") if chat.get("fixed_title") else title_of(chat.get("history") or [])
+        return ChatInfo(str(chat["id"]), title or "(no text)", float(chat.get("created") or 0),
                         float(chat.get("updated") or 0), sum(1 for m in chat.get("history") or [] if _is_request(m)),
-                        str(chat.get("model") or ""), find)
+                        str(chat.get("model") or ""), find, TITLE_VERSION)
 
     # ------------------------------------------------------------------ one chat
     def save(self, chat: dict[str, Any]) -> None:
         """Keep a chat (``id``, ``created``, ``msgs`` [[role, text]...], ``history``, ``model``,
         ``chat_model``, ``chat_effort``); the oldest beyond ``KEEP`` are deleted."""
-        chat = dict(chat, v=1, updated=time.time(), title=title_of(chat.get("history") or []))
+        chat = dict(chat, v=1, updated=time.time(), title=str(chat.get("title") or "")[:80] if chat.get("fixed_title")
+                    else title_of(chat.get("history") or []))
         chat["history"] = clean_history(chat.get("history") or [])
         chat["msgs"] = [[r, t[:MAX_TEXT]] for r, t in chat.get("msgs") or [] if t]
         self._write(self._file(chat["id"]), chat)

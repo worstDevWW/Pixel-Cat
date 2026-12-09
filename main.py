@@ -35,6 +35,12 @@ def main() -> int:
                         help="with --install --quiet: also install Ollama and let the cat download the model")
     parser.add_argument("--delete-data", action="store_true",
                         help="with --uninstall --quiet: also delete the cat's settings and memory")
+    parser.add_argument("--with-vm", action="store_true",
+                        help="with --install --quiet: also set up the cat's VM if this PC suits one (VirtualBox: the "
+                             "cat asks before installing it)")
+    parser.add_argument("--vm-agent", metavar="LINK", default="",
+                        help="the cat's agent inside its Windows VM (only runs inside the cat's VirtualBox VM)")
+    parser.add_argument("--vm-dry", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     from pixelcat import paths
@@ -44,6 +50,11 @@ def main() -> int:
     setup_logging(args.debug)
     log = logging.getLogger("pixelcat")
     win32.set_dpi_awareness()  # before any window exists
+
+    if args.vm_agent:
+        from pixelcat.vm import guest
+
+        return guest.main(args.vm_agent, args.vm_dry)
 
     from pixelcat import installer
 

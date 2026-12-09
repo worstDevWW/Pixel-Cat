@@ -36,7 +36,7 @@ from typing import Any, Callable
 from PySide6.QtCore import Signal
 
 from .. import paths
-from .external import Credentials, ExternalWorker, media_type
+from .external import COPILOT_WINDOW, Credentials, ExternalWorker, media_type
 
 log = logging.getLogger(__name__)
 
@@ -326,7 +326,11 @@ async def _models_of(client: Any) -> list[dict[str, Any]]:
             continue                                 # (the cat needs its tools)
         efforts = list(getattr(m, "supported_reasoning_efforts", None) or []) if sup is None or sup.reasoning_effort \
             else []
-        out.append({"id": m.id, "name": m.name or m.id, "efforts": efforts, "vision": bool(sup and sup.vision)})
+        lim = getattr(getattr(m, "capabilities", None), "limits", None)
+        window = int(getattr(lim, "max_context_window_tokens", 0) or getattr(lim, "max_prompt_tokens", 0) or 0)
+        prompt = int(getattr(lim, "max_prompt_tokens", 0) or 0)
+        out.append({"id": m.id, "name": m.name or m.id, "efforts": efforts, "vision": bool(sup and sup.vision),
+                    **({"context": window} if window else {}), **({"prompt": prompt} if prompt else {})})
     return out
 
 
@@ -440,17 +444,20 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n] + " …"
 
 
-def compose(msgs: list[dict[str, Any]]) -> str:
+def compose(msgs: list[dict[str, Any]], window: int = 0) -> str:
     """What the runtime hasn't seen yet as one message: the user's latest message(s), after a
     short account of anything else that happened meanwhile (another model's replies, tool
-    results without a waiting call, an earlier part of the chat)."""
+    results without a waiting call, an earlier part of the chat).  ``window``: the model's context
+    window in tokens - the earlier part may fill about half of it (unknown: ``COPILOT_WINDOW``)."""
+    room = int((window or COPILOT_WINDOW) * 0.5 * 3)         # (characters: about 3 per token)
+    each = max(1200, min(20_000, room // 40))                # (one message's share - results get half)
     latest: list[str] = []
     i = len(msgs)
     while i > 0 and msgs[i - 1].get("role") == "user" and not _is_result(msgs[i - 1]):
         i -= 1
         text = str(msgs[i].get("content") or "").strip()
         if msgs[i].get("images"):
-            text += " (a picture was attached - I can't see it here)"
+            text += " (the attached picture comes with this message)"
         if text:
             latest.insert(0, text)
     lines: list[str] = []
@@ -458,17 +465,18 @@ def compose(msgs: list[dict[str, Any]]) -> str:
     for m in msgs[:i]:
         role, text = m.get("role"), str(m.get("content") or "").strip()
         if _is_result(m):
-            lines.append(f"[result of {m.get('tool_name', 'a tool')}] {_clip(_result_text(m), 600)}")
+            lines.append(f"[result of {m.get('tool_name', 'a tool')}] {_clip(_result_text(m), each // 2)}")
         elif role == "user" and text:
             talk = True
-            lines.append(f"User: {_clip(text, 1200)}")
+            lines.append(f"User: {_clip(text, each)}")
         elif role == "assistant":
             calls = ", ".join(str((tc.get("function") or {}).get("name", "")) for tc in m.get("tool_calls") or [])
             if text or calls:
                 talk = True
-                lines.append(f"You: {_clip(text, 1200)}" + (f" [used: {calls}]" if calls else ""))
-    while sum(len(x) for x in lines) > 14_000 and len(lines) > 1:
-        lines.pop(0)                                 # (the oldest part goes first)
+                lines.append(f"You: {_clip(text, each)}" + (f" [used: {calls}]" if calls else ""))
+    total = sum(len(x) for x in lines)
+    while total > room and len(lines) > 1:
+        total -= len(lines.pop(0))                   # (the oldest part goes first)
     head = ""
     if lines:
         head = ("(Earlier in this chat - for context, already done:)\n" if talk else "") + "\n".join(lines)
@@ -681,9 +689,20 @@ class CopilotChat:
         else:
             if self.pending:
                 await self.abort()                   # (a stopped task, a new message: the old calls are dropped)
-            prompt = compose(new)
+            prompt = compose(new, int((w.info or {}).get("context") or 0))
             self.turn = True
-            await self.session.send(prompt)
+            pics = [b for m in others if m.get("role") == "user" for b in m.get("images") or [] if isinstance(b, str) and b]
+            if pics:                                 # (the user's own pictures, from the chat's + button)
+                atts = [{"type": "blob", "data": b, "mimeType": media_type(b), "displayName": f"picture {k + 1}"}
+                        for k, b in enumerate(pics)]
+                try:
+                    await self.session.send(prompt, attachments=atts)
+                except Exception:  # noqa: BLE001 - the message still goes, without the pictures
+                    log.warning("copilot: the attached pictures couldn't be sent", exc_info=True)
+                    await self.session.send(prompt.replace("(the attached picture comes with this message)",
+                                                           "(a picture was attached, but it couldn't be sent)"))
+            else:
+                await self.session.send(prompt)
         await self._wait(w)
 
     def _answer(self, results: list[dict[str, Any]]) -> None:
@@ -721,6 +740,8 @@ class CopilotChat:
                 tokens = int(d.input_tokens or 0) + int(d.output_tokens or 0)
                 if tokens:
                     w.used.emit("copilot", tokens)
+                if int(d.input_tokens or 0):
+                    w.context.emit(int(d.input_tokens))
                 cu = d.copilot_usage
                 if cu is not None and cu.total_nano_aiu:
                     w.credits.emit(float(cu.total_nano_aiu) / 1e9)

@@ -72,6 +72,11 @@ def main() -> int:
         "--name", "PixelCat", "--add-data", f"{ROOT / 'config.json'}{os.pathsep}.",
         "--exclude-module", "tkinter", "--exclude-module", "numpy", "--distpath", str(staging),
         "--collect-submodules", "copilot",          # GitHub's Copilot SDK (imported lazily, on first use)
+        "--collect-submodules", "mcp.client",       # the MCP SDK's client (connections; imported lazily too)
+        "--collect-submodules", "mcp.shared", "--collect-submodules", "mcp.os",
+        "--collect-submodules", "pixelcat.vm",      # the cat's VM (its agent runs this exe inside the VM)
+        "--hidden-import", "win32com.client", "--hidden-import", "pythoncom",   # VirtualBox's COM API (vm/vbox.py)
+        "--collect-submodules", "winrt", "--collect-binaries", "winrt",       # the music panel (desktop/media.py)
     ]
     if icon is not None:
         cmd += ["--icon", str(icon)]
