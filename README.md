@@ -16,9 +16,7 @@ Work mode: give a chat a folder (the Work button or /work) and the cat can work 
 
 If your PC is strong enough, the cat can even get its own computer: a VM in VirtualBox (free VM Software). The installer checks your PC and recommends a size (Low, Medium, High, Very high, or your own), the cat installs VirtualBox if you say yes and sets up Ubuntu by itself in the background. That takes a while the first time (about 40 minutes on my PC), but only once, after that every chat gets its own copy of it, which is ready in a few seconds. You can watch what it does live in the chat, or open its window and do stuff in there yourself, the cat just waits until you're done. Finished work lands in your workspace or as files in the chat that you can open, copy or save, and pictures (like a drawing) show up right in the chat, so you see the result even when you're not watching the VM. If you have your own Windows 11 key, you can also get a Windows VM instead (not the key of your PC though, a VM needs its own license). If the VM breaks, the cat tries to fix it and tells you. On weaker PCs it just uses background mode on the PC itself.
 
-And if an app isn't there (like Paint in the Linux VM), the cat doesn't just give up. It uses another app that does the same thing or installs one in the VM, and tells you about it.
-
-There's even more in the chat menu: connections (MCP servers, like GitHub or GitLab), skills you can add, and long-term tasks the cat runs on a schedule or when something happens (like a new message), but only after you approve them. Oh, and you can give the cat its own name in the settings.
+There's even more in the chat menu: connections (MCP servers, like GitHub or GitLab), skills you can add, and longterm tasks the cat runs on a schedule or when something happens (like a new message), but only after you approve them. Oh, and you can give the cat its own name in the settings.
 
 Installing: Just run the installer and wait for it to do the magic for you. It checks your PC and recommends an AI model (and a VM, if your PC can handle one).
 
