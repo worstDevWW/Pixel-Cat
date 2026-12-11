@@ -4,6 +4,8 @@ Usage:  python build.py
 Output: dist/PixelCat.exe        the app (portable: just run it; config.json next to it customises it)
         dist/PixelCat-Setup.exe  the same exe under a Setup name: it installs Pixel Cat for the
                                  current user (Start menu, Settings -> Apps, no admin rights)
+The phone app (..\\Pixel Cat Mobile\\dist\\PixelCat-Android.apk, if it's built) goes into the exe: Settings ->
+Phone -> Connect a phone offers it to the phone.
 
 The icon is rendered from the procedural sprite at build time, so the project
 still contains no binary asset files.
@@ -58,6 +60,13 @@ def make_icon() -> Path | None:
     return out
 
 
+def phone_app() -> Path | None:
+    """The phone app's release APK (Pixel Cat Mobile, built by its own build.py next to this project)."""
+    env = os.environ.get("PIXELCAT_PHONE_APK")
+    apk = Path(env) if env else ROOT.parent / "Pixel Cat Mobile" / "dist" / "PixelCat-Android.apk"
+    return apk if apk.is_file() else None
+
+
 def main() -> int:
     icon = None
     try:
@@ -77,7 +86,13 @@ def main() -> int:
         "--collect-submodules", "pixelcat.vm",      # the cat's VM (its agent runs this exe inside the VM)
         "--hidden-import", "win32com.client", "--hidden-import", "pythoncom",   # VirtualBox's COM API (vm/vbox.py)
         "--collect-submodules", "winrt", "--collect-binaries", "winrt",       # the music panel (desktop/media.py)
+        "--hidden-import", "segno",                 # the phone link's QR codes (ui/phonewin.py, imported lazily)
     ]
+    apk = phone_app()
+    if apk is not None:                             # the phone app: offered by Settings -> Phone -> Connect a phone
+        cmd += ["--add-data", f"{apk}{os.pathsep}phone"]
+    else:
+        print("note: the phone app isn't built - the installer won't offer it (see ..\\Pixel Cat Mobile\\build.py)")
     if icon is not None:
         cmd += ["--icon", str(icon)]
     cmd.append(str(ROOT / "main.py"))

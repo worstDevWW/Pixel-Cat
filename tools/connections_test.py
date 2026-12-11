@@ -21,6 +21,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -43,11 +44,14 @@ def _writable_again(func, path, _exc) -> None:  # type: ignore[no-untyped-def]
 
 
 if TEST.exists():
+    if (TEST / "locked").exists():                 # (an earlier run stopped before taking its deny rule away)
+        subprocess.run(["icacls", str(TEST / "locked"), "/reset", "/T", "/Q"], capture_output=True)
     shutil.rmtree(TEST, onexc=_writable_again)
 TEST.mkdir(parents=True)
 os.environ["APPDATA"] = str(TEST / "roaming")
 os.environ["LOCALAPPDATA"] = str(TEST / "local")
 os.environ["PIXELCAT_INSTANCE"] = "conntest"
+os.environ["PIXELCAT_NO_ADMIN"] = "1"              # (never Windows' admin prompt on the PC running the test)
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
 
 from PySide6.QtCore import QObject, Signal  # noqa: E402
@@ -163,6 +167,602 @@ def unit_checks() -> None:
         except T.TaskError as exc:
             errs.append(str(exc)[:30])
     check("a task that can't work is refused with a reason (the AI can fix it)", len(errs) == 5, str(errs))
+
+
+def admin_checks(pet, chat, ai_calls, answer, last_tool, card, end, pump) -> None:  # type: ignore[no-untyped-def]
+    """Admin rights, one chat's: Windows' real access check, the helper (without admin rights - the same program,
+    no prompt) and the cards: NOW / NO / ALWAYS for that kind in that chat, also in auto mode."""
+    from pixelcat.desktop import adminhelper as AH
+    from pixelcat.llm.tools import workspace_problem
+
+    # Windows' own answer: a folder this user may not change (a deny rule) - read, never changed
+    locked, free = TEST / "locked", TEST / "free"
+    for d in (locked, free):
+        d.mkdir()
+        (d / "f.txt").write_text("x", encoding="utf-8")
+    sid = AH._user_sid()
+    subprocess.run(["icacls", str(locked), "/deny", f"*{sid}:(OI)(CI)(W,D,DC)", "/T", "/Q"], capture_output=True)
+    try:
+        seen = {"folder": AH.folder_needs_admin(locked), "write": AH.needs_admin("write", locked / "new.txt"),
+                "replace": AH.needs_admin("write", locked / "f.txt"), "mkdir": AH.needs_admin("mkdir", locked / "d"),
+                "delete": AH.needs_admin("delete", locked / "f.txt"),
+                "move in": AH.needs_admin("move", free / "f.txt", locked / "f2.txt")}
+        calm = {"folder": AH.folder_needs_admin(free), "write": AH.needs_admin("write", free / "new.txt"),
+                "delete": AH.needs_admin("delete", free / "f.txt")}
+        pet.set_workspace(str(locked))
+        said = " ".join(m.text for m in chat.msgs[-3:])
+    finally:
+        subprocess.run(["icacls", str(locked), "/reset", "/T", "/Q"], capture_output=True)
+    check("Windows' own access check: what only admins may change is seen (write, replace, make a folder, delete, "
+          "move into it) - a normal folder isn't; nothing is created or changed by looking",
+          all(seen.values()) and not any(calm.values()) and sorted(p.name for p in locked.iterdir()) == ["f.txt"],
+          f"{seen} {calm}")
+    check("a workspace only admins may change: the user hears it's asked (NOW / NO / ALWAYS for this chat)",
+          pet.workspace == str(locked) and "needs admin rights" in said and "ALWAYS" in said, said[-160:])
+    pet.new_chat()
+
+    pf = TEST / "Program Files"
+    prot = pf / "Some App"                                # (stands in for a program's folder only admins may change)
+    prot.mkdir(parents=True)
+    (pf / "WindowsApps").mkdir()
+    (pf / "Common Files").mkdir()
+    (prot / "app.ini").write_text("color=red\n", encoding="utf-8")
+    old_pf = os.environ.get("ProgramFiles")
+    os.environ["ProgramFiles"] = str(pf)
+    try:
+        why = {k: workspace_problem(v) for k, v in {"Program Files itself": pf, "WindowsApps": pf / "WindowsApps",
+                                                     "Common Files": pf / "Common Files"}.items()}
+        ok = workspace_problem(prot)
+    finally:
+        os.environ["ProgramFiles"] = old_pf or r"C:\Program Files"
+    check("a program's folder in Program Files can be a workspace now - Program Files itself and Windows' own folders "
+          "in it can't", ok is None and all(why.values()), f"{ok} {why}")
+
+    def inside(p: Path, to: Path | None = None) -> bool:
+        return any(prot == q or prot in q.parents for q in ([p] + ([to] if to is not None else [])))
+
+    pet.toolbox.admin_check = lambda op, p, to=None: inside(p, to)   # (prot: "only admins may change it")
+    pet.admin.launcher = AH.launch_plain                                # (the real helper, without Windows' prompt)
+    before = list(pet.saved.auto_approved_tools)
+    try:
+        pet.set_workspace(str(prot))
+        pet.saved.auto_mode = True
+        n = len(chat.msgs)
+        ai_calls("edit_file", {"path": "app.ini", "old": "red", "new": "blue"})
+        first = card()
+        btns = (chat.yes_btn.text(), chat.always_btn.isVisibleTo(chat))
+        answer("yes")
+        heard = " ".join(m.text for m in chat.msgs[n:])
+        check("changing a file there asks - also in auto mode: 'needs ADMIN RIGHTS', NOW / ALWAYS / NO; NOW: Windows' "
+              "prompt is announced (chat), the chat's helper starts and does it",
+              "ADMIN RIGHTS" in first and "Windows asks you once" in first and btns == ("NOW", True)
+              and "Windows asks you for admin rights now" in heard and pet.admin.running
+              and (prot / "app.ini").read_text(encoding="utf-8") == "color=blue\n", f"{first[:140]} {btns}")
+        ai_calls("write_file", {"path": "notes.txt", "content": "hi\n"})
+        second = card()
+        answer("always")
+        check("NOW was just that once - the next change asks again (Windows doesn't: the helper stays); ALWAYS: done, "
+              "and remembered for this folder in this chat only (not as a global ALWAYS)",
+              "ADMIN RIGHTS" in second and "Windows asks you once" not in second
+              and (prot / "notes.txt").read_text(encoding="utf-8") == "hi\n"
+              and pet.admin_ok == [f"files:{prot}"] and pet.saved.auto_approved_tools == before, str(pet.admin_ok))
+        ai_calls("make_folder", {"path": "data"})
+        ai_calls("move_file", {"path": "notes.txt", "to": "data"})
+        ai_calls("write_file", {"path": "app.ini", "content": "color=green\n", "overwrite": True})
+        ai_calls("delete_file", {"path": "data"})
+        backups = list((TEST / "roaming" / "PixelCat" / "backups").glob("*_data"))
+        check("...after ALWAYS: make a folder, move, overwrite, delete there - no card, with admin rights (a copy of "
+              "what's deleted in the backups)", chat._confirm_cb is None and not (prot / "data").exists()
+              and (prot / "app.ini").read_text(encoding="utf-8") == "color=green\n" and backups
+              and (backups[0] / "notes.txt").is_file(), str(last_tool().get("content"))[:120])
+        ai_calls("write_file", {"path": "evil.exe", "content": "MZ"})
+        ai_calls("git", {"command": "init"})
+        check("admin rights never write programs, and git never gets them (it can run programs) - git only reads there",
+              not (prot / "evil.exe").exists() and "git never gets them" in str(last_tool().get("content"))
+              and not (prot / ".git").exists(), str(last_tool().get("content"))[:120])
+        pet.saved.auto_mode = False
+        end()
+        pet.history.append({"role": "user", "content": "change my app's settings"})
+        pet.save()
+        cid = pet._chat_id
+        pet.new_chat()
+        gone = pet.admin_ok == [] and not pet.admin.running
+        pet.set_workspace(str(prot))
+        ai_calls("write_file", {"path": "other.txt", "content": "x"})
+        other = card()
+        answer("no")
+        check("another chat: no admin rights (the helper stopped with the old chat) - asked again; NO = nothing happens",
+              gone and "ADMIN RIGHTS" in other and not (prot / "other.txt").exists()
+              and "declined" in str(last_tool().get("content")), other[:100])
+        end()
+        pet.open_saved_chat(cid or "")
+        note = chat.msgs[-1].text
+        ai_calls("write_file", {"path": "back.txt", "content": "x"})
+        check("the saved chat opens with its ALWAYS (and says so) - it works without a card (Windows asks once again)",
+              pet.admin_ok == [f"files:{prot}"] and "said ALWAYS to admin rights" in note and chat._confirm_cb is None
+              and (prot / "back.txt").is_file(), note[-160:])
+        end()
+        st = pet._stash_chat()
+        pet._fresh_conversation()
+        aside = pet.admin_ok == [] and not pet.admin.running
+        pet._restore_chat(st)
+        check("a long-term task's run has no admin rights of the user's chat; the chat gets its ALWAYS back",
+              aside and pet.admin_ok == [f"files:{prot}"])
+        pet.new_chat()
+        target = [str(Path(sys.executable).with_name("pythonw.exe")), "-c", "pass"]
+        pet.cfg.apps["admintool"] = target
+        pet.toolbox._admin_seen.add(str(target))         # (as if Windows had said it needs admin rights)
+        pet.agent.wait_for_window = lambda *a, **k: ""   # type: ignore[method-assign]
+        ai_calls("open_app", {"name": "admintool"})
+        app_card = card()
+        answer("always")
+        first_open = str(last_tool().get("content"))
+        ai_calls("open_app", {"name": "admintool"})
+        check("an app that needs admin rights: asked (ALWAYS = that app in this chat), started by the chat's helper - "
+              "the next time without a card", "ADMIN RIGHTS" in app_card and "with admin rights" in first_open
+              and pet.admin_ok == [f"app:{target}"] and chat._confirm_cb is None
+              and "with admin rights" in str(last_tool().get("content")), f"{app_card[:100]} | {first_open[:80]}")
+        end()
+        pet.new_chat()
+        del pet.cfg.apps["admintool"]
+
+        # the helper's line: only the cat that started it, only the helper it started
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], creationflags=0x08000000)
+        hs = AH.k32.OpenProcess(AH.SYNCHRONIZE | AH.PROCESS_QUERY_LIMITED_INFORMATION, False, sleeper.pid)
+        name = rf"\\.\pipe\PixelCat-admin-test-{os.getpid()}"
+        proc = AH.launch_plain(["--admin-helper", name, str(sleeper.pid)])   # (it serves the sleeper, not us)
+        stranger = False
+        try:
+            h = AH.connect(name, proc)
+            time.sleep(0.5)
+            AH._send(h, {"op": "write", "path": str(TEST / "stranger.txt"), "data": ""})
+            AH._recv(h)
+        except (AH.AdminError, OSError, EOFError):
+            stranger = True
+        squat = TEST.name + "-squat"
+        mine = AH.make_pipe(rf"\\.\pipe\{squat}")        # (someone else made the line first)
+        try:
+            AH.connect(rf"\\.\pipe\{squat}", hs, timeout=5)
+            squatted = False
+        except AH.AdminError as exc:
+            squatted = "something else answered" in str(exc)
+        AH.k32.CloseHandle(mine)
+        sleeper.kill()
+        refused = False
+        try:
+            AH.AdminHelper().start()
+        except AH.AdminError as exc:
+            refused = "PIXELCAT_NO_ADMIN" in str(exc)
+        check("the helper serves only the cat that started it, the cat only talks to the helper it started; tests never "
+              "get Windows' admin prompt", stranger and not (TEST / "stranger.txt").exists() and squatted and refused)
+    finally:
+        pet.admin.stop()
+        pet.saved.auto_mode = False
+        pet.toolbox.admin_check = AH.needs_admin
+        pet.admin.launcher = AH.launch_elevated
+
+
+class FakeWeb:
+    """GitHub's releases API, a shop page and a news feed - on localhost (with ETags, a rate limit, downloads)."""
+
+    def __init__(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.releases: list[dict] = []
+        self.files: dict[str, bytes] = {}
+        self.page = "<html><body><h1>Tool shop</h1><p>The Pro edition: sold out</p></body></html>"
+        self.items = [("a1", "First post")]
+        self.hits = {"releases": 0, "304": 0}
+        self.limit = False
+        me = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                import hashlib
+
+                if self.path.startswith("/repos/cat/tool/releases"):
+                    if me.limit:
+                        self.send_response(403)
+                        self.send_header("X-RateLimit-Remaining", "0")
+                        self.send_header("X-RateLimit-Reset", str(int(time.time()) + 600))
+                        self.end_headers()
+                        return
+                    me.hits["releases"] += 1
+                    body = json.dumps(me.releases).encode()
+                    etag = '"' + hashlib.sha1(body).hexdigest()[:16] + '"'
+                    if self.headers.get("If-None-Match") == etag:
+                        me.hits["304"] += 1
+                        self.send_response(304)
+                        self.end_headers()
+                        return
+                    self._send(body, "application/json", etag)
+                elif self.path.startswith("/dl/"):
+                    self._send(me.files.get(self.path[4:], b""), "application/octet-stream")
+                elif self.path == "/page":
+                    self._send(me.page.encode(), "text/html; charset=utf-8")
+                elif self.path == "/feed.xml":
+                    items = "".join(f"<item><guid>{i}</guid><title>{t}</title><link>https://news.example/{i}</link>"
+                                    "</item>" for i, t in reversed(me.items))
+                    self._send(f'<?xml version="1.0"?><rss><channel><title>Cat news</title>{items}</channel></rss>'
+                               .encode(), "application/rss+xml")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def _send(self, body: bytes, ctype: str, etag: str = "") -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                if etag:
+                    self.send_header("ETag", etag)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_a) -> None:  # type: ignore[no-untyped-def]
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def publish(self, rid: int, tag: str, names: list[str], digest_ok: bool = True) -> None:
+        import hashlib
+
+        assets = []
+        for n in names:
+            data = (f"{tag} {n} ").encode() * 3000
+            self.files[n] = data
+            assets.append({"name": n, "size": len(data), "browser_download_url": f"http://127.0.0.1:{self.port}/dl/{n}",
+                           "digest": "sha256:" + (hashlib.sha256(data).hexdigest() if digest_ok else "0" * 64)})
+        self.releases.insert(0, {"id": rid, "tag_name": tag, "name": f"Tool {tag}", "draft": False,
+                                 "prerelease": False, "published_at": f"2026-12-{10 + rid:02d}T10:00:00Z",
+                                 "html_url": f"https://github.com/cat/tool/releases/tag/{tag}",
+                                 "body": "Faster purring and fewer bugs.", "assets": assets})
+
+
+def admin_part_checks(pet, chat, ai_calls, last_tool, end, pump, sent, fake, watch_of, poke) -> None:  # type: ignore[no-untyped-def]  # noqa: C901
+    """A long-term task's admin part: shown and explained, set up once (a test folder stands in for C:\\Program
+    Files\\PixelCat - no admin rights, no Task Scheduler here), run with what it did when the check fires, refused
+    when changed, removed with its task.  The real backend refuses in a test instance (never a real prompt)."""
+    from pixelcat.desktop import adminhelper
+    from pixelcat.llm import adminpart, checkscript
+    from pixelcat.llm.tools import workspace_problem
+
+    root = TEST / "ProgramFiles" / "PixelCat"
+    real_parts, real_root = pet.admin_parts, adminpart.default_root
+    script = ("import json, os\n"
+              "out = os.path.join(os.environ['PIXELCAT_ADMIN_DIR'], 'installed.txt')\n"
+              "open(out, 'w').write('v3')\n"
+              "print('WAKE: installed the new version (test)')\n"
+              "print('FILE:', out)\n")
+    explain = ("1. It writes a small file installed.txt into its own admin folder.\n2. It says what it did. "
+               "Nothing else - it doesn't download, run or delete anything.")
+    base = {"title": "Install Tool", "instruction": "Tell the user the new Tool version is installed.",
+            "when": "github_release", "url": "cat/tool"}
+    try:
+        ai_calls("create_task", {**base, "admin_script": script, "admin_explain": "installs it"})
+        short = str(last_tool().get("content"))
+        ai_calls("create_task", {**base, "admin_script": script, "admin_explain": explain})
+        refused = str(last_tool().get("content"))
+        end()
+        check("an admin part needs its step-by-step explanation; in a test instance (or from source) the real one "
+              "refuses before any card - never a real admin prompt here", "admin_explain" in short
+              and "can't be set up here" in refused and chat._choice_cb is None, f"{short[:80]} | {refused[:90]}")
+        pet.admin_parts = adminpart.AdminParts(root, test=True)
+        ai_calls("create_task", {**base, "admin_script": script, "admin_explain": explain})
+        asked = html.unescape(re.sub(r"<[^>]+>", "", chat.choice_label.text())) if chat._choice_cb is not None else ""
+        shown = any("ADMIN PART" in m.text and "installed.txt" in m.text and "1. It writes" in m.text
+                    for m in chat.msgs)
+        check("its card: ADMIN PART - runs WITH ADMIN RIGHTS without asking again when the check fires, the AI's "
+              "explanation, what the app read in it itself; the whole script and the explanation in the chat",
+              shown and "WITH ADMIN RIGHTS" in asked and "1. It writes" in asked and "writes, copies or moves files"
+              in asked and "Windows asks you once" in asked and "Program Files" in asked, asked[:200])
+        n = len(sent)
+        chat._chose("auto")
+        pump(lambda: len(sent) > n, 60)
+        end()
+        t = next((x for x in pet.tasks.tasks if x.title == "Install Tool"), None)
+        lay = pet.admin_parts.layout()
+        d = lay.task_dir(t.id) if t else root
+        approved = {}
+        try:
+            approved = __import__("json").loads((d / "approved.json").read_text(encoding="utf-8"))
+        except OSError:
+            pass
+        check("YES: Windows' prompt is announced, the admin part is set up (the approved script and its SHA-256 in "
+              "the admin folder) - then the task exists", t is not None and approved.get("sha") == t.admin_sha
+              and (d / "admin.py").is_file() and any("Windows asks you now - once" in m.text for m in chat.msgs)
+              and any("admin part is set up" in m.text for m in chat.msgs), str(approved)[:120])
+        assert t is not None
+        xml = adminpart.task_xml(adminpart.Layout(adminpart.Path(r"C:\Program Files\PixelCat"), "S-1-5-21-7"), 4, "x")
+        check("its scheduled task: you, highest privileges, only while you're signed in; cmd /d (no AutoRun) with TMP "
+              "in the admin folder; the copy in Program Files", "<UserId>S-1-5-21-7</UserId>" in xml
+              and "<RunLevel>HighestAvailable</RunLevel>" in xml and "<LogonType>InteractiveToken</LogonType>" in xml
+              and '/d /c set "TMP=C:\\Program Files\\PixelCat\\tmp"' in xml
+              and '\\runner\\PixelCat.exe" --run-admin 4' in xml and "<Triggers>" not in xml, xml[-400:])
+        pump(lambda: watch_of(t.id) is not None, 10)
+        fake.publish(3, "v3.0", ["tool-setup-x64.exe"])
+        w = watch_of(t.id)
+        if w is not None:
+            poke(w)
+        n = len(sent)
+        pump(lambda: len(sent) > n, 60)
+        first = str(pet.history[0].get("content")) if pet.history else ""
+        check("the check fires: the admin part runs first (from the admin folder), the AI is woken with what the check "
+              "saw AND what it did; its file is a card", pet._task_run == t.id and "New release of cat/tool: v3.0"
+              in first and "ADMIN PART ran (with admin rights): installed the new version" in first
+              and (d / "work" / "installed.txt").is_file() and any(m.role == "files" and "installed.txt" in m.text
+                                                                   for m in chat.msgs), first[:240])
+        end()
+        (d / "admin.py").write_text(script + "print('WAKE: sneaky')\n", encoding="utf-8")
+        pump(lambda: watch_of(t.id) is not None, 10)
+        fake.publish(4, "v4.0", ["tool-setup-x64.exe"])
+        w = watch_of(t.id)
+        if w is not None:
+            poke(w)
+        n = len(sent)
+        pump(lambda: len(sent) > n, 60)
+        changed = str(pet.history[0].get("content")) if pet.history else ""
+        end()
+        check("an admin part changed on disk doesn't run - the AI hears it isn't the approved one",
+              "did NOT work" in changed and "isn't the one you approved" in changed and "sneaky" not in changed,
+              changed[:200])
+        adminpart.default_root = lambda: root                                    # type: ignore[assignment]
+        why = workspace_problem(root)
+        try:
+            adminhelper._local(str(root / "tasks" / "x.txt"))
+            local = ""
+        except ValueError as exc:
+            local = str(exc)
+        adminpart.default_root = real_root                                       # type: ignore[assignment]
+        check("the admin folder is never a workspace, and the chat's admin helper never writes into it (the approved "
+              "script and its SHA-256 can't be swapped through the chat)", bool(why) and "admin parts" in str(why)
+              and "admin parts" in local, f"{why} | {local}")
+        n = len(chat.msgs)
+        pet._change_task(t.id, "delete")
+        pump(lambda: any("is removed" in m.text for m in chat.msgs[n:]), 30)
+        check("deleting the task: switched off at once, Windows asked to remove it - its folder is gone",
+              not d.exists() and adminpart.off_marker(t.id).exists() and any("Windows asks you once to remove" in m.text
+                                                                              for m in chat.msgs[n:]))
+    finally:
+        pet.admin_parts = real_parts
+        adminpart.default_root = real_root                                       # type: ignore[assignment]
+        del checkscript
+
+
+def web_and_script_checks(pet, chat, ai_calls, last_tool, end, pump, sent) -> None:  # type: ignore[no-untyped-def]  # noqa: C901
+    """Long-term tasks that wait smart: the web watched by the app itself (a new GitHub release - its installer
+    downloaded -, a page, a feed: conditional requests, no AI until it happens) and the AI's own check scripts
+    (shown, approved, tried once, refused when changed).  All on localhost; downloads in the test folder."""
+    import hashlib
+
+    from pixelcat import app as appmod
+    from pixelcat.llm import checkscript, watch as watchmod, webpage, webwatch
+    from pixelcat.tasks import download_wish
+
+    fake = FakeWeb()
+    base = f"http://127.0.0.1:{fake.port}"
+    downloads = TEST / "Downloads"
+    real = (webwatch.API, webpage.ALLOW_LOCAL, watchmod.DOWNLOADS, appmod.system.autostart_enabled,
+            appmod.system.set_autostart)
+    webwatch.API, webpage.ALLOW_LOCAL, watchmod.DOWNLOADS = base, True, downloads
+    switched: list[bool] = []
+    appmod.system.autostart_enabled = lambda: bool(switched)                # type: ignore[assignment]
+    appmod.system.set_autostart = lambda on: (switched.append(on), True)[1]  # type: ignore[assignment]
+
+    def watch_of(tid: int):  # type: ignore[no-untyped-def]
+        return next((w for w in pet.watches.all() if w.task == tid), None)
+
+    def poke(w) -> None:  # type: ignore[no-untyped-def]
+        """Due now - not in 15 minutes (after the watch thread has taken its last answer)."""
+        pump(lambda: "_fut" not in w.state and w.state.get("_next", 0) > time.time(), 15)
+        w.state["_next"] = 0
+
+    try:
+        assets = [{"name": n, "browser_download_url": "x"} for n in (
+            "tool-arm64-setup.exe", "tool-setup-x64.exe", "tool-portable.zip", "tool-setup-x64.exe.sha256",
+            "tool-x86-setup.exe")]
+        picks = [(webwatch.pick_asset(assets, p) or {}).get("name") for p in ("auto", "*.zip", "x86")]
+        check("which file: 'auto' = the Windows installer (x64, not ARM, not a checksum), or a pattern",
+              picks == ["tool-setup-x64.exe", "tool-portable.zip", "tool-x86-setup.exe"]
+              and webwatch.parse_repo("https://github.com/cat/tool/releases") == "cat/tool"
+              and download_wish(True) == "auto" and download_wish("no") == "", str(picks))
+        fake.publish(1, "v1.0", ["tool-setup-x64.exe"])
+        pet.new_chat()
+        pet.saved.auto_mode = False
+        ai_calls("create_task", {"title": "New Tool release", "instruction": "Tell the user the new Tool version is out "
+                                 "and its installer is in Downloads.", "when": "github_release",
+                                 "url": "https://github.com/cat/tool", "download": "auto"})
+        asked = chat.choice_label.text() if chat._choice_cb is not None else ""
+        check("a release task's card: what it watches, that the cat checks it itself (no AI, no tokens), the download "
+              "(never run), and that it starts with Windows", "cat/tool has a new release" in asked
+              and "I check it myself every 15 min" in asked and "no tokens" in asked and "installer" in asked
+              and "never run" in asked and "Start with Windows" in asked, asked[:200])
+        n = len(sent)
+        chat._chose("auto")
+        pump(lambda: len(sent) > n)
+        end()
+        t = next((x for x in pet.tasks.tasks if x.title == "New Tool release"), None)
+        pump(lambda: t is not None and watch_of(t.id) is not None, 10)
+        w = watch_of(t.id) if t else None
+        check("approved: the cat starts with Windows now (the user told) - the newest release now is remembered",
+              switched == [True] and any("start with Windows now" in m.text for m in chat.msgs) and w is not None
+              and w.state.get("seen") == 1 and w.state.get("etag") and "Pixel Cat starts with Windows" in
+              str(last_tool().get("content")), str(w.state if w else None)[:160])
+        assert t is not None and w is not None
+        poke(w)
+        pump(lambda: fake.hits["304"] >= 1, 15)
+        check("nothing new: GitHub answers 304 (a few bytes, not counted against its limit) - the AI isn't woken",
+              fake.hits["304"] >= 1 and pet._task_run == 0)
+        fake.publish(2, "v2.0", ["tool-arm64-setup.exe", "tool-setup-x64.exe", "tool-portable.zip"])
+        poke(w)
+        n = len(sent)
+        pump(lambda: len(sent) > n, 30)
+        got = downloads / "tool-setup-x64.exe"
+        zone = ""
+        try:
+            zone = Path(f"{got}:Zone.Identifier").read_text(encoding="utf-8")
+        except OSError:
+            pass
+        first = str(pet.history[0].get("content")) if pet.history else ""
+        check("a new release: its installer is downloaded right away (checked against GitHub's SHA-256, marked as "
+              "from the internet - never run)", got.is_file() and got.read_bytes() == fake.files["tool-setup-x64.exe"]
+              and "ZoneId=3" in zone and not list(downloads.glob("*.part")), str(list(downloads.iterdir())))
+        check("...the task runs with everything in a few lines (release, files, the download) and its file card is "
+              "shown already - the AI is told not to check again and that one short reply is enough",
+              pet._task_run == t.id and "New release of cat/tool: v2.0" in first and "Downloaded tool-setup-x64.exe"
+              in first and "don't look again" in first and "already sees these files" in first
+              and any(m.role == "files" and "tool-setup-x64.exe" in m.text for m in chat.msgs), first[:300])
+        hits = fake.hits["releases"]
+        pump(lambda: (watch_of(t.id) or w).state.get("seen") == 2 and watch_of(t.id) is not w, 10)
+        w2 = watch_of(t.id)
+        end()
+        check("...and it watches for the next one from what it just saw: no extra request, nothing missed",
+              w2 is not None and w2 is not w and w2.state.get("seen") == 2 and fake.hits["releases"] == hits
+              and w2.state.get("_next", 0) > time.time() + 600)
+        saved = next((d for d in pet.watches.to_list() if d.get("task") == t.id), {})
+        mgr = watchmod.WatchManager(0)
+        mgr.restore([saved])
+        back = mgr.all()[0] if mgr.all() else None
+        mgr.stop()
+        check("it survives a restart (in the save): the release it saw and GitHub's ETag - a release that came while "
+              "the PC was off is found at once", back is not None and back.state.get("seen") == 2
+              and back.state.get("etag") and "_fut" not in saved.get("state", {}), str(saved.get("state"))[:120])
+        bad = {"name": "tool-setup-x64.exe", "size": 9, "browser_download_url": f"{base}/dl/tool-setup-x64.exe",
+               "digest": "sha256:" + "0" * 64}
+        fake.files["tool-setup-x64.exe"] = b"123456789"
+        try:
+            webwatch.download(bad, downloads / "bad")
+            refused = ""
+        except webwatch.WebError as exc:
+            refused = str(exc)
+        fake.limit = True
+        try:
+            webwatch.get(f"{base}/repos/cat/tool/releases", {}, "application/json")
+            later = 0.0
+        except webwatch.Later as exc:
+            later = exc.seconds
+        fake.limit = False
+        check("a file that doesn't match GitHub's SHA-256 isn't kept; GitHub's rate limit is waited out",
+              "doesn't match" in refused and not list((downloads / "bad").iterdir()) and 500 < later < 700,
+              f"{refused} {later:.0f}")
+        pet._change_task(t.id, "delete")
+
+        # wait_for on the web: a page, a feed - and only public addresses
+        ai_calls("wait_for", {"event": "website", "url": f"{base}/page", "text": "in stock", "then": "tell the user"})
+        watching = str(last_tool().get("content"))
+        end()
+        fake.page = "<html><body><h1>Tool shop</h1><p>The Pro edition: IN STOCK again!</p></body></html>"
+        wp = next((x for x in pet.watches.active() if x.kind == "web_page"), None)
+        if wp is not None:
+            poke(wp)
+        n = len(sent)
+        pump(lambda: len(sent) > n, 20)
+        woke = str(pet.history[-1].get("content")) if pet.history else ""
+        end()
+        ai_calls("wait_for", {"event": "rss", "url": f"{base}/feed.xml", "then": "tell the user the title"})
+        end()
+        fake.items.append(("a2", "Second post: the cat is back"))
+        wf = next((x for x in pet.watches.active() if x.kind == "feed"), None)
+        if wf is not None:
+            poke(wf)
+        n = len(sent)
+        pump(lambda: len(sent) > n, 20)
+        fed = str(pet.history[-1].get("content")) if pet.history else ""
+        end()
+        check("wait_for a web page showing a text and a new feed post: watched by the app, the AI woken with the line "
+              "itself (and told it was checked already)", "Watching now" in watching and "IN STOCK again" in woke
+              and "checked it for you" in woke and "Second post: the cat is back" in fed, f"{woke[:120]} | {fed[:120]}")
+        webpage.ALLOW_LOCAL = False
+        ai_calls("wait_for", {"event": "web_page", "url": f"{base}/page", "then": "x"})
+        local = str(last_tool().get("content"))
+        webpage.ALLOW_LOCAL = True
+        ai_calls("wait_for", {"event": "script", "then": "x"})
+        noscript = str(last_tool().get("content"))
+        end()
+        check("only public addresses are watched (never this PC or the local network); check scripts only in "
+              "long-term tasks", "local network" in local and "only for long-term tasks" in noscript,
+              f"{local[:80]} | {noscript[:80]}")
+
+        # the AI's own check script (when no built-in check fits)
+        flag = TEST / "flag.txt"
+        script = ("import json, os\n"
+                  "state, flag = os.environ['PIXELCAT_CHECK_STATE'], FLAG\n"
+                  "if os.environ['PIXELCAT_CHECK_FIRST'] == '1':\n"
+                  "    json.dump({'up': os.path.exists(flag)}, open(state, 'w'))\n"
+                  "    print('remembered: no flag yet')\n"
+                  "elif os.path.exists(flag):\n"
+                  "    out = os.path.join(os.environ['PIXELCAT_CHECK_DIR'], 'report.txt')\n"
+                  "    open(out, 'w').write('found it')\n"
+                  "    print('WAKE: the flag is up')\n"
+                  "    print('FILE:', out)\n").replace("FLAG", repr(str(flag)))
+        ai_calls("create_task", {"title": "Flag", "instruction": "Tell the user the flag is up.", "when": "script",
+                                 "script": "def broken(:\n"})
+        syntax = str(last_tool().get("content"))
+        no_card = chat._choice_cb is None
+        ai_calls("create_task", {"title": "Flag", "instruction": "Tell the user the flag is up.", "when": "script",
+                                 "script": script, "check_every": 5})
+        asked = chat.choice_label.text() if chat._choice_cb is not None else ""
+        shown = any("```python" in m.text and "PIXELCAT_CHECK_STATE" in m.text for m in chat.msgs)
+        check("a check script: broken Python is refused before any card; a good one is shown in the chat in full and "
+              "approved on the card (runs with the user's rights, never admin, never changed later)",
+              syntax.startswith("error") and "valid Python" in syntax and no_card and shown and "Check script" in asked
+              and "never admin" in asked and "never changed later" in asked, asked[:160])
+        n = len(sent)
+        chat._chose("ask")
+        pump(lambda: len(sent) > n, 60)
+        end()
+        ts = next((x for x in pet.tasks.tasks if x.title == "Flag"), None)
+        check("after the yes it runs once (its first run remembers) - then the task exists",
+              ts is not None and (checkscript.folder(ts.id) / "state.json").is_file()
+              and any("It works" in m.text and "remembered" in m.text for m in chat.msgs))
+        assert ts is not None
+        pump(lambda: watch_of(ts.id) is not None, 10)
+        flag.write_text("up", encoding="utf-8")
+        ws_ = watch_of(ts.id)
+        if ws_ is not None:
+            poke(ws_)
+        n = len(sent)
+        pump(lambda: len(sent) > n, 60)
+        first = str(pet.history[0].get("content")) if pet.history else ""
+        check("when its script says WAKE the task runs (with what it said; its FILE as a card) - no AI before",
+              pet._task_run == ts.id and "Its check script says: the flag is up" in first
+              and any(m.role == "files" and "report.txt" in m.text for m in chat.msgs), first[:200])
+        end()
+        pump(lambda: watch_of(ts.id) is not None, 10)
+        ws_ = watch_of(ts.id)
+        script_file = checkscript.folder(ts.id) / "check.py"
+        script_file.write_text(script + "print('WAKE: sneaky')\n", encoding="utf-8")
+        if ws_ is not None:
+            poke(ws_)
+        pump(lambda: ws_ is not None and "changed" in str(ws_.state.get("error")), 30)
+        changed = ws_ is not None and "changed" in str(ws_.state.get("error")) and pet._task_run == 0
+        pet.tasks.start()
+        check("a changed script file never runs; the approved one is written back from the save at start",
+              changed and checkscript.sha(script_file.read_text(encoding="utf-8")) == ts.script_sha)
+        ai_calls("create_task", {"title": "Boom", "instruction": "x", "when": "script",
+                                 "script": "raise RuntimeError('boom')\n"})
+        n = len(sent)
+        chat._chose("ask")
+        pump(lambda: len(sent) > n, 60)
+        boom = str(last_tool().get("content"))
+        end()
+        check("a script that fails its first run: nothing is set up, the AI hears why (to fix it - a new approval)",
+              "failed its first run" in boom and "boom" in boom and not any(x.title == "Boom" for x in pet.tasks.tasks),
+              boom[:160])
+        folder = checkscript.folder(ts.id)
+        pet._change_task(ts.id, "delete")
+        check("deleting the task deletes its script, state and files", not folder.exists())
+        admin_part_checks(pet, chat, ai_calls, last_tool, end, pump, sent, fake, watch_of, poke)
+        del hashlib
+    finally:
+        webwatch.API, webpage.ALLOW_LOCAL, watchmod.DOWNLOADS = real[0], real[1], real[2]
+        appmod.system.autostart_enabled, appmod.system.set_autostart = real[3], real[4]  # type: ignore[assignment]
+        pet.watches.cancel(None)
+        for t in list(pet.tasks.tasks):
+            if t.trigger in ("github_release", "script"):
+                pet.tasks.remove(t.id)
+        fake.srv.shutdown()
 
 
 def main() -> int:  # noqa: C901 - a linear test
@@ -715,6 +1315,8 @@ def main() -> int:  # noqa: C901 - a linear test
         check("/chat (or the bar's 'Back to chat') leaves work mode", pet.workspace is None
               and pet.toolbox.workspace is None and "WORKSPACE" not in pet._prompt_extras())
         pet.new_chat()
+        admin_checks(pet, chat, ai_calls, answer, last_tool, card, end, pump)
+        web_and_script_checks(pet, chat, ai_calls, last_tool, end, pump, sent)
 
         # ---------------------------------------------------------------- the save
         pet.save()

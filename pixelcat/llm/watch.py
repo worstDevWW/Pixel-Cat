@@ -16,9 +16,16 @@ Kinds:
 * window_closed  - a window that is open now closes (e.g. a progress dialog)
 * file           - a file appears or changes, or any new file lands in a folder (downloads)
 * time           - a clock time or some minutes from now
+* github_release - a new release of a GitHub repository (its installer can be downloaded right away)
+* web_page       - a web page changes, or shows (or stops showing) a text
+* feed           - a new post in an RSS / Atom feed
+* script         - a long-term task's check script (checkscript.py) says WAKE - only for tasks
+The web kinds (webwatch.py) and scripts are checked every few minutes on a worker of their own (a slow site,
+a download or a script never holds up the other watches) - the web ones with conditional requests.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import threading
 import time
@@ -31,12 +38,16 @@ from PySide6.QtCore import QObject, Signal
 
 log = logging.getLogger(__name__)
 
-KINDS = ("notification", "window_text", "window_opened", "window_closed", "file", "time")
+WEB_KINDS = ("github_release", "web_page", "feed")
+SLOW_KINDS = (*WEB_KINDS, "script")        # checked on a worker, every few minutes
+KINDS = ("notification", "window_text", "window_opened", "window_closed", "file", "time", *SLOW_KINDS)
+SCRIPT_TELL = 3                            # a check script that failed this often in a row: the AI is told (once)
 MAX_ACTIVE = 10
 DEFAULT_MINUTES = 8 * 60
 MAX_MINUTES = 7 * 24 * 60
 INTERVAL = {"notification": 2.0, "window_text": 5.0, "window_opened": 2.0, "window_closed": 2.0, "file": 3.0,
             "time": 1.0}
+DOWNLOADS: Path | None = None              # where a release's file goes (None: the user's Downloads; tests: theirs)
 # browsers/download tools write these while a download is still running
 TEMP_EXT = {".crdownload", ".part", ".partial", ".tmp", ".download", ".opdownload", ".!ut", ".aria2"}
 
@@ -62,6 +73,10 @@ class Watch:
     state: dict[str, Any] = field(default_factory=dict)   # baseline (JSON-safe)
     task: int = 0              # a long-term task's watch (tasks.py) - not one of wait_for's
     phase: str = ""            # a task's hidden step before it can fire again ("reset")
+    url: str = ""              # web kinds: the address (github_release: owner/name)
+    every: int = 0             # web kinds: minutes between two checks (0: the kind's default)
+    download: str = ""         # github_release: download the new release's file ('auto' = its installer, or a pattern)
+    sha: str = ""              # script: the approved script's SHA-256 (path: its file)
 
     def to_dict(self) -> dict[str, Any]:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "state"}
@@ -174,7 +189,64 @@ class Checker:
                 w.state["mode"], w.state["sig"] = "change", [st.st_size, st.st_mtime]
             else:
                 w.state["mode"] = "appear"
+        elif w.kind in WEB_KINDS:
+            from . import webwatch
+            from .webpage import WebError
+
+            try:
+                if w.kind == "github_release":
+                    w.state["note"] = webwatch.release_baseline(w.url, w.text, w.state)
+                elif w.kind == "web_page":
+                    return webwatch.page_baseline(w.url, w.text, w.gone, w.state)
+                else:
+                    webwatch.feed_baseline(w.url, w.state)
+            except (WebError, webwatch.Later) as exc:
+                raise WatchError(str(exc)) from None
+        elif w.kind == "script":
+            from . import checkscript
+
+            try:
+                ok = checkscript.sha(Path(w.path).read_text(encoding="utf-8")) == w.sha
+            except OSError:
+                ok = False
+            if not ok:
+                raise WatchError("its check script is missing or was changed")
         return ""
+
+    def _check_script(self, w: Watch) -> str:
+        from . import checkscript
+
+        try:
+            res = checkscript.run(Path(w.path), w.sha)
+        except checkscript.CheckError as exc:
+            raise WatchError(str(exc)) from None
+        files = [f for f in res.files if Path(f).is_file()]
+        if files:
+            w.state["files"] = files
+        if not res.wake:
+            return ""
+        return f"Its check script says: {res.wake}" + (f" (files: {', '.join(Path(f).name for f in files)})"
+                                                       if files else "")
+
+    def _check_github_release(self, w: Watch) -> str:
+        from . import webwatch
+
+        folder = DOWNLOADS
+        if w.download and folder is None:
+            from .. import paths
+
+            folder = paths.known_folder("downloads") or Path.home() / "Downloads"
+        return webwatch.release_check(w.url, w.text, w.state, w.download, folder)
+
+    def _check_web_page(self, w: Watch) -> str:
+        from . import webwatch
+
+        return webwatch.page_check(w.url, w.text, w.gone, w.state)
+
+    def _check_feed(self, w: Watch) -> str:
+        from . import webwatch
+
+        return webwatch.feed_check(w.url, w.text, w.state)
 
     def _app_ok(self, app_id: str, w: Watch) -> bool:
         from ..desktop.notifications import app_matches
@@ -325,6 +397,7 @@ class WatchManager(QObject):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._errors: dict[int, int] = {}
+        self._web: concurrent.futures.ThreadPoolExecutor | None = None
 
     # ------------------------------------------------------------------ list
     def active(self) -> list[Watch]:
@@ -345,7 +418,8 @@ class WatchManager(QObject):
     def duplicate_of(self, w: Watch) -> Watch | None:
         """An active watch for the same thing (models sometimes call wait_for twice in a row)."""
         def key(x: Watch) -> tuple[str, ...]:
-            return (x.kind, x.app.lower().strip(), x.text.lower().strip(), x.path.lower(), str(x.gone))
+            return (x.kind, x.app.lower().strip(), x.text.lower().strip(), x.path.lower(), str(x.gone),
+                    x.url.lower().strip())
 
         for o in self.active():
             if key(o) != key(w):
@@ -358,6 +432,10 @@ class WatchManager(QObject):
         with self._lock:
             if not w.task and sum(1 for x in self._watches if not x.task) >= MAX_ACTIVE:
                 raise WatchError(f"I'm already watching {MAX_ACTIVE} things - stop one first (stop_waiting)")
+            if w.kind in SLOW_KINDS and "_next" not in w.state:     # (its baseline / first run just happened)
+                from .webwatch import every
+
+                w.state["_next"] = time.time() + every(w.kind, w.every) * 60
             self._watches.append(w)
             self._next_id = max(self._next_id, w.id + 1)
         log.info("watch #%d started: %s", w.id, w.short() if not w.task else w.label)
@@ -408,6 +486,8 @@ class WatchManager(QObject):
 
     def stop(self) -> None:
         self._stop.set()
+        if self._web is not None:
+            self._web.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------------ thread
     def _ensure_thread(self) -> None:
@@ -416,25 +496,68 @@ class WatchManager(QObject):
             self._thread = threading.Thread(target=self._loop, name="pixelcat-watch", daemon=True)
             self._thread.start()
 
+    def _web_step(self, w: Watch, now: float) -> str:
+        """A slow watch (the web, a check script): its check runs on a worker (the network can take seconds, a
+        download or a script minutes) - started when it's due, its answer taken when it's done.  Errors
+        (offline, a site down) never end it: it tries again later, less often.  A check script that keeps
+        failing is told once (the AI tells the user), and goes on trying."""
+        from . import webwatch
+
+        fut = w.state.get("_fut")
+        if fut is None:
+            if now >= w.state.get("_next", 0):
+                if self._web is None:
+                    self._web = concurrent.futures.ThreadPoolExecutor(3, thread_name_prefix="pixelcat-web")
+                w.state["_fut"] = self._web.submit(self.checker.check, w)
+            return ""
+        if not fut.done():
+            return ""
+        w.state.pop("_fut", None)
+        gap = webwatch.every(w.kind, w.every) * 60
+        try:
+            detail = fut.result()
+            for k in ("_fails", "error", "told"):
+                w.state.pop(k, None)
+            w.state["_next"] = time.time() + gap
+            return detail
+        except webwatch.Later as exc:
+            w.state["_next"] = time.time() + exc.seconds
+            log.info("watch #%d: %s - again in %d min", w.id, exc, exc.seconds // 60)
+        except Exception as exc:  # noqa: BLE001 - offline, the site down: later again
+            n = w.state["_fails"] = w.state.get("_fails", 0) + 1
+            w.state["error"] = str(exc)[:300]
+            w.state["_next"] = time.time() + (gap if w.kind == "script" else min(gap * 2 ** min(n - 1, 3), 3 * 3600))
+            if n in (1, 5, 20):
+                log.warning("watch #%d check failed (%d): %s", w.id, n, exc)
+            if w.kind == "script" and n >= SCRIPT_TELL and not w.state.get("told"):
+                w.state["told"] = True
+                return (f"CHECK SCRIPT FAILED {n} times in a row - {exc}. It keeps trying every "
+                        f"{gap // 60} min. Tell the user what's wrong (it can't be changed - a fixed script would be "
+                        "a new task, which they approve again).")
+        return ""
+
     def _loop(self) -> None:
         while not self._stop.wait(1.0):
             for w in self.all():
                 now = time.time()
-                if now < w.state.get("_next", 0):
+                if w.kind in SLOW_KINDS:
+                    detail = self._web_step(w, now)
+                elif now < w.state.get("_next", 0):
                     continue
-                try:
-                    detail = self.checker.check(w)
-                    self._errors.pop(w.id, None)
-                    took = time.time() - now   # slow apps are read less often
-                    w.state["_next"] = time.time() + max(INTERVAL.get(w.kind, 3.0), took * 5)
-                except Exception as exc:  # noqa: BLE001 - a watch must not kill the thread
-                    w.state["_next"] = time.time() + INTERVAL.get(w.kind, 3.0)
-                    n = self._errors[w.id] = self._errors.get(w.id, 0) + 1
-                    if n in (1, 10):
-                        log.warning("watch #%d check failed (%d): %s", w.id, n, exc)
-                    if n < 30:
-                        continue
-                    detail = f"I had to stop watching - checking kept failing ({exc})."
+                else:
+                    try:
+                        detail = self.checker.check(w)
+                        self._errors.pop(w.id, None)
+                        took = time.time() - now   # slow apps are read less often
+                        w.state["_next"] = time.time() + max(INTERVAL.get(w.kind, 3.0), took * 5)
+                    except Exception as exc:  # noqa: BLE001 - a watch must not kill the thread
+                        w.state["_next"] = time.time() + INTERVAL.get(w.kind, 3.0)
+                        n = self._errors[w.id] = self._errors.get(w.id, 0) + 1
+                        if n in (1, 10):
+                            log.warning("watch #%d check failed (%d): %s", w.id, n, exc)
+                        if n < 30:
+                            continue
+                        detail = f"I had to stop watching - checking kept failing ({exc})."
                 if detail:
                     self._fire(w, detail, False)
                 elif w.kind != "time" and w.until and now >= w.until:

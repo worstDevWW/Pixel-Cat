@@ -878,6 +878,259 @@ def side_panel_checks(pet) -> None:  # type: ignore[no-untyped-def]  # noqa: C90
         shutil.rmtree(ws, ignore_errors=True)
 
 
+def todo_checks(pet) -> None:  # type: ignore[no-untyped-def]  # noqa: C901 - linear checks
+    """The user's own to-do list (the left side panel): global, the same in every chat; a task from another chat
+    says so; the AI never sees it.  Nothing is saved to disk (``pet.save`` is a stand-in), never shown."""
+    from pixelcat import persistence
+    from pixelcat.llm.prompt import build_system_prompt
+    from pixelcat.todos import TodoStore, clean
+
+    broken = clean({"lists": [{"id": "a", "name": "", "items": [{"text": ""}, "x", {"text": " Milk ", "done": 1}]},
+                              {"id": "a"}, 5], "current": "nope", "collapsed": "yes"})
+    check("to-do data: broken parts dropped, at least one list, a list chosen, flags only when really set",
+          len(broken["lists"]) == 1 and [i["text"] for i in broken["lists"][0]["items"]] == ["Milk"]
+          and broken["lists"][0]["items"][0]["done"] is False and broken["current"] == "a"
+          and broken["collapsed"] is False and clean(None)["lists"][0]["name"] == "My tasks")
+
+    s = TodoStore({})
+    a, b, c = (s.add(t, "chat-1") for t in ("one", "two", "three"))
+    s.set_done(a["id"], True)
+    order_done = [i["text"] for i in s.open_items()], [i["text"] for i in s.done_items()]
+    s.set_done(a["id"], False)
+    s.reorder([c["id"], a["id"], b["id"]])
+    s.delete(b["id"])
+    gone = [i["text"] for i in s.open_items()]
+    s.undo()
+    check("to-do store: done tasks leave the open ones (back at the end when undone), drag order kept, a delete "
+          "can be undone (in its place)", order_done == (["two", "three"], ["one"])
+          and gone == ["three", "one"] and [i["text"] for i in s.open_items()] == ["three", "one", "two"]
+          and not s.can_undo, str(order_done))
+    work = s.add_list("Work")
+    s.move_to(c["id"], work["id"])
+    s.set_done(a["id"], True)
+    cleared = s.clear_done(s.lists[0]["id"])
+    s.delete_list(work["id"])
+    check("to-do lists: a new one is shown at once; tasks move between lists; Clear removes the done ones; deleting a "
+          "list deletes its tasks (the last list is only emptied)", cleared == 1 and len(s.lists) == 1
+          and [i["text"] for i in s.lists[0]["items"]] == ["two"] and s.data["current"] == s.lists[0]["id"])
+
+    st = persistence._from_dict({"todos": "junk"})
+    keep = persistence.SavedState()
+    keep.todos = {"lists": [{"id": "x", "name": "L", "items": [{"id": "1", "text": "secret plan"}]}]}
+    check("the save: the to-do lists are kept with the rest of the save, damaged ones start empty - never part of an "
+          "exported progress file", st.todos == {} and persistence._from_dict(
+              {"todos": keep.todos}).todos == keep.todos and "todos" not in persistence.progress_of(keep))
+
+    chat = pet._ensure_chat()
+    panel = chat.todo_panel
+    store = pet.todo
+    for lst in list(store.lists):
+        store.delete_list(lst["id"])
+    pet.new_chat()
+    panel.set_chat(pet._chat_id or "", {})
+    panel.add_edit.setText("Ask IT about the VPN")
+    panel._add()
+    first_chat = pet._chat_id
+    it = store.open_items()[0] if store.open_items() else {}
+    check("adding a task in the panel: it's in the one global store, remembers the chat it was written in (a new "
+          "chat gets its id for it) - and the app's save holds it", it.get("text") == "Ask IT about the VPN"
+          and bool(first_chat) and it.get("chat") == first_chat and panel.tag_of(it) is None
+          and pet.saved.todos["lists"][0]["items"][0]["text"] == "Ask IT about the VPN", str(it))
+    pet.new_chat()
+    panel.set_chat(pet._chat_id or "", {first_chat: "Plan my trip to Lisbon"})
+    tag = panel.tag_of(it)
+    opened: list[str] = []
+    real_open = pet.open_saved_chat
+    pet.open_saved_chat = lambda cid: opened.append(cid)          # type: ignore[method-assign]
+    chat.history_open.disconnect()
+    chat.history_open.connect(pet.open_saved_chat)
+    panel.item_action(it["id"], "chat", tag[1] if tag else "")
+    pet.open_saved_chat = real_open                               # type: ignore[method-assign]
+    chat.history_open.disconnect()
+    chat.history_open.connect(pet.open_saved_chat)
+    panel.set_chat(pet._chat_id or "", {})
+    check("in another chat the same list shows - the task says where it came from (a click opens that chat); a chat "
+          "that isn't in the history any more: 'from another chat'", store.open_items()[0]["id"] == it["id"]
+          and tag == ("↪ from “Plan my trip to Lisbon”", first_chat) and opened == [first_chat]
+          and panel.tag_of(it) == ("↪ from another chat", ""), f"{tag} {opened}")
+
+    panel._sel = it["id"]
+    panel.refresh()
+    panel.d_note.setPlainText("Ticket #4711")
+    panel._commit_note()
+    panel.d_title.setText("Ask IT about the VPN certificate")
+    panel._commit_title()
+    panel.set_done(it["id"], True)
+    done_view = panel.done_list.isVisible() or panel.done_list.count() == 1
+    panel.delete(it["id"])
+    undo_shown = not panel.undo_lbl.isHidden() and "Undo" in panel.undo_lbl.text()
+    panel.undo()
+    check("a task's details: title and notes are saved as you type, Done moves it to the done ones, Delete shows "
+          "Undo - and Undo brings it back", store.find(it["id"]) is not None
+          and store.find(it["id"])[2]["note"] == "Ticket #4711"
+          and store.find(it["id"])[2]["text"] == "Ask IT about the VPN certificate" and done_view and undo_shown)
+    panel.list_action("new")
+    renaming = panel.name_edit.isVisibleTo(panel) and panel._renaming
+    panel.name_edit.setText("Groceries")
+    panel._name_done()
+    names = [lst["name"] for lst in store.lists]
+    panel.list_action("select", store.lists[0]["id"])
+    store.set_flag("collapsed", True)
+    folded = not panel.body.isVisibleTo(panel) and chat._left.stretch(0) == 0
+    store.set_flag("collapsed", False)
+    check("lists: New list opens its name for typing; the chip switches lists; the panel folds up to its title "
+          "(the workspace tree gets the room)", bool(renaming) and names[-1] == "Groceries" and folded
+          and panel.body.isVisibleTo(panel), str(names))
+    prompt = build_system_prompt(pet.toolbox.names(), "Pixel", True, pet._prompt_extras())
+    check("only for the user: the AI never sees it (not in the prompt, the tools or the chat's history)",
+          "VPN certificate" not in prompt and not any("todo" in n for n in pet.toolbox.names())
+          and "VPN certificate" not in str(pet.history))
+    for lst in list(store.lists):
+        store.delete_list(lst["id"])
+
+
+def backdrop_checks(pet) -> None:  # type: ignore[no-untyped-def]  # noqa: C901 - linear checks
+    """Settings -> Chat background: the pictures in every style, the chat's view, the user's own pictures (in
+    build\\backdroptest - never the real data folder).  The chat is never shown on screen."""
+    import shutil
+
+    from PySide6.QtGui import QColor, QImage
+
+    from pixelcat import persistence
+    from pixelcat.ui import backdrops, theme
+
+    test = ROOT / "build" / "backdroptest"
+    shutil.rmtree(test, ignore_errors=True)
+    test.mkdir(parents=True)
+    real_dir = backdrops.own_dir
+    backdrops.own_dir = lambda: test / "backgrounds"                    # type: ignore[assignment]
+    chat = pet._ensure_chat()
+    chat.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    chat.set_fullscreen(False)
+    chat.resize(*chat._want_size())
+    chat.show()
+    app = QApplication.instance()
+    before = (pet.saved.chat_bg, pet.saved.chat_bg_strength, theme.choice("style"))
+
+    def corner(img: QImage) -> set[int]:
+        """The colours along the view's left edge (no text there - the document keeps its margin)."""
+        return {img.pixel(1, y) for y in range(img.height() // 2, img.height() - 2, 3)}
+
+    def view_img() -> QImage:
+        app.processEvents()
+        return chat.view.viewport().grab().toImage()
+
+    try:
+        blank = []
+        for sk in theme.STYLES:
+            theme.configure(sk)
+            for key in backdrops.ARTS:
+                img = backdrops.render(key, 150, 120).scaled(30, 24)
+                if len({img.pixel(x, y) for x in range(30) for y in range(24)}) < 3:
+                    blank.append(f"{key}@{sk}")
+        theme.configure("catchat")
+        grouped = [a for arts in backdrops.STYLE_ARTS.values() for a in arts]
+        check("30 pictures, each drawn in code - three for every style (the first is the style's own) - in every "
+              "style (300 combinations), none of them empty",
+              len(backdrops.ARTS) == 30 and sorted(grouped) == sorted(backdrops.ARTS)
+              and set(backdrops.STYLE_ARTS) == set(theme.STYLES)
+              and all(len(a) == 3 for a in backdrops.STYLE_ARTS.values()) and not blank, str(blank))
+        items = pet._bg_items()
+        keys = [it.key for it in items]
+        groups = [it for it in items if it.key.startswith("chatbg_group:")]
+        check("Settings -> Chat background: Style's own (names it), None, then a category per style - each with its "
+              "3 pictures, with previews; 'Your own picture…' and Strength",
+              keys[:2] == ["chatbg:style", "chatbg:none"] and [g.key for g in groups] == [
+                  f"chatbg_group:{k}" for k in theme.STYLES] and all(
+                  [c.key for c in g.children] == [f"chatbg:{a}" for a in backdrops.STYLE_ARTS[g.key.split(':')[1]]]
+                  and all(c.picture is not None for c in g.children) for g in groups)
+              and groups[0].label == "Cat Chat" and groups[0].note == "YOUR STYLE" and items[0].note == "PAW PRINTS"
+              and "chatbg:add" in keys and keys[-1] == "chatbg_strength" and items[0].checked, str(keys))
+        pet._on_menu("chatbg:aurora")
+        mid = next(g for g in pet._bg_items() if g.key == "chatbg_group:midnight")
+        check("a picture from another style's category: chosen, and its category names it",
+              pet.saved.chat_bg == "aurora" and chat.backdrop.key == "aurora" and mid.note == "AURORA"
+              and next(c for c in mid.children if c.key == "chatbg:aurora").checked, mid.note)
+        pet._on_menu("chatbg:none")
+        plain = corner(view_img())
+        pet._on_menu("chatbg:ocean")
+        sea = corner(view_img())
+        field = QColor(theme.current().field).rgb()
+        check("choosing one: saved, and the chat's message area shows it (None: the plain colour)",
+              pet.saved.chat_bg == "ocean" and chat.backdrop.key == "ocean" and plain == {field}
+              and len(sea) > 2 and sea != plain, f"{len(plain)} / {len(sea)} colours")
+        chat.set_fullscreen(True)
+        app.processEvents()
+        big = corner(view_img())
+        wide = chat.view.viewport().width()
+        chat.set_fullscreen(False)
+        app.processEvents()
+        check("...in the big chat too (drawn for its size)", len(big) > 2 and wide > chat.view.viewport().width(),
+              f"{wide}px wide")
+        check("with a picture the text keeps its distance from the border (no plain strip around the picture)",
+              "padding: 0px" in chat.view.styleSheet() and chat.view.document().documentMargin() > 4)
+        chat._reset_view()
+        chat._flush()
+        margin_kept = chat.view.document().documentMargin() > 4
+        pet._on_menu("chatbg:style")
+        theme.configure("midnight")
+        night = chat.backdrop.key
+        theme.configure("catchat")
+        check("'Style's own' follows the style (Midnight: the night sky, Cat Chat: paw prints); a new chat keeps "
+              "the text's distance", night == "night" and chat.backdrop.key == "paws" and margin_kept, night)
+        pet._on_menu("chatbg:strength:strong")
+        check("Strength: soft / normal / strong - saved and shown", pet.saved.chat_bg_strength == "strong"
+              and chat.backdrop.strength == "strong")
+        pet._on_menu("chatbg:strength:normal")
+        # the user's own picture
+        src = test / "My Holiday Photo.png"
+        pic = QImage(3000, 2000, QImage.Format.Format_RGB32)
+        pic.fill(QColor(220, 30, 30))
+        pic.save(str(src))
+        n = len(chat.msgs)
+        pet._add_own_bg(str(src))
+        kept = list((test / "backgrounds").iterdir())
+        copy = QImage(str(kept[0])) if kept else QImage()
+        img = view_img()
+        px = QColor(img.pixel(2, img.height() // 2))
+        said = " ".join(m.text for m in chat.msgs[n:])
+        chosen = bool(kept) and pet.saved.chat_bg == f"own:{kept[0].name}"
+        check("your own picture: a copy is kept and shown behind a veil of the chat's colour - the chat says so",
+              chosen and px.red() > px.green() + 20 and "My Holiday Photo.png" in said,
+              f"{[k.name for k in kept]} {px.name()} {said[:60]}")
+        check("...the copy is at most 2560 pixels and the original stays where it was",
+              max(copy.width(), copy.height()) == backdrops.MAX_SIDE and src.is_file(),
+              f"{copy.width()}x{copy.height()}")
+        own_group = next((it for it in pet._bg_items() if it.key == "chatbg_group:own"), None)
+        own_items = own_group.children if own_group is not None else []
+        check("...it's in the 'Your pictures' category with its preview, chosen - and 'Remove this picture' shows",
+              len(own_items) == 2 and own_items[0].checked and own_items[0].picture is not None
+              and own_items[0].label == "My Holiday Photo" and own_items[1].key == "chatbg:remove",
+              str([it.label for it in own_items]))
+        bad = test / "notes.png"
+        bad.write_text("not a picture", encoding="utf-8")
+        n = len(chat.msgs)
+        pet._add_own_bg(str(bad))
+        check("something that isn't a picture is refused with a reason - the background stays",
+              pet.saved.chat_bg.startswith("own:") and any("isn't a picture" in m.text for m in chat.msgs[n:]))
+        st = persistence.SavedState(chat_bg=pet.saved.chat_bg)
+        check("the choice is saved - but not in an exported progress file", "chat_bg" not in
+              persistence.progress_of(st) and persistence._from_dict({"chat_bg": 5}).chat_bg == "style")
+        pet._on_menu("chatbg:remove")
+        check("Remove this picture: its copy is deleted, back to the style's own",
+              pet.saved.chat_bg == "style" and not list((test / "backgrounds").iterdir())
+              and chat.backdrop.key == "paws")
+        check("a picture that's gone (deleted by hand) falls back to the style's own",
+              backdrops.normalize("own:gone-123456.jpg") == "style")
+    finally:
+        backdrops.own_dir = real_dir                                    # type: ignore[assignment]
+        pet.saved.chat_bg, pet.saved.chat_bg_strength = before[0], before[1]
+        theme.configure(before[2])
+        chat.set_backdrop(pet.saved.chat_bg, pet.saved.chat_bg_strength)
+        chat.hide()
+        chat.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+
+
 def main() -> int:
     setup_logging(False)
     win32.set_dpi_awareness()
@@ -927,18 +1180,19 @@ def main() -> int:
           and cos[2].children[0].key == "hat:" and len(cos[2].children) == 11 and len(hat_rows) == 115
           and not any(not h.locked for h in hat_rows) and cos[2].children[1].note == "0/10",
           f"{len(cos[2].children) - 1} groups, {len(hat_rows)} hats, {cos[2].children[1].note}")
-    check("Settings: Name, Style, Accent color, Size, Font, AI model, Cat's VM, Your progress, then the on/off settings",
-          [c.key for c in sets] == ["set_name", "set_style", "set_accent", "set_size", "set_font", "set_model",
-                                    "set_vm", "progress", "quiet", "autostart", "automode", "bgmode", "preload_ai",
-                                    "explore"],
+    check("Settings: Name, Style, Accent color, Size, Font, Chat background, AI model, Cat's VM, Phone, Your "
+          "progress, then the on/off settings",
+          [c.key for c in sets] == ["set_name", "set_style", "set_accent", "set_size", "set_font", "set_bg",
+                                    "set_model", "set_vm", "set_phone", "progress", "quiet", "autostart", "automode",
+                                    "bgmode", "preload_ai", "explore"],
           str([c.label for c in sets]))
     styles = sets[1].children
     check("10 styles to choose from, the current one marked", len(styles) == 10
           and sum(1 for c in styles if c.checked) == 1 and styles[0].label == "Cat Chat", str([c.label for c in styles]))
-    local = [c for c in sets[5].children if c.key != "ext"]
+    local = [c for c in sets[6].children if c.key != "ext"]
     check("AI models from tiny to huge, with sizes and which are downloaded - then External AI models",
           [c.label for c in local][0] == "Tiny 0.8B" and [c.label for c in local][-1] == "Huge 122B"
-          and any("READY" in c.note for c in local) and sets[5].children[-1].label == "External AI models",
+          and any("READY" in c.note for c in local) and sets[6].children[-1].label == "External AI models",
           str([c.note for c in local]))
     render("menu_closed.png")
     check("the sections start folded: 6 rows", len(m._rows) == 6)
@@ -1191,6 +1445,8 @@ def main() -> int:
     composer_checks(pet)
     fullscreen_checks(pet)
     side_panel_checks(pet)
+    todo_checks(pet)
+    backdrop_checks(pet)
     vm_kind_checks(pet, written)
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed", flush=True)

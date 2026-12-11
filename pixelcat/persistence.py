@@ -90,10 +90,16 @@ class SavedState:
     chat_size: list[float] = field(default_factory=list)          # the chat window's size in art pixels (w, h)
     chat_full: bool = False                  # the chat fills its screen
     chat_panels: bool = True                 # a wide chat shows its side panels (music, usage, the workspace's files)
+    chat_bg: str = "style"                   # Settings -> Chat background: style / none / a picture / own:<file>
+    chat_bg_strength: str = "normal"         # ...how strong it shows: soft / normal / strong
     background_mode: bool = False            # the chat's AI works without the user's mouse and keyboard
     connections: list[dict[str, Any]] = field(default_factory=list)  # MCP servers (secrets: keys.dat)
     skills_off: list[str] = field(default_factory=list)              # skills the user switched off
     tasks: list[dict[str, Any]] = field(default_factory=list)        # long-term tasks (tasks.py)
+    todos: dict[str, Any] = field(default_factory=dict)              # the user's own to-do lists (todos.py)
+    phone_on: bool = False                   # Settings -> Phone: paired phones may connect (phone/)
+    phone_pc_id: str = ""                    # this PC's id for its phones (not a secret)
+    phones: list[dict[str, Any]] = field(default_factory=list)       # paired phones (their tokens: keys.dat)
 
 
 # ------------------------------------------------------------------ checking what was read
@@ -124,18 +130,22 @@ def _from_dict(data: Any, only: tuple[str, ...] | None = None) -> SavedState:
             setattr(st, name, min(1.0, max(0.0, float(getattr(st, name)))))
         except (TypeError, ValueError):
             setattr(st, name, getattr(fresh, name))
-    for name in ("game_best", "fish_book", "ext_settings", "ext_usage"):
+    for name in ("game_best", "fish_book", "ext_settings", "ext_usage", "todos"):
         if not isinstance(getattr(st, name), dict):
             setattr(st, name, getattr(fresh, name))
-    for name in ("tutorials_seen", "auto_approved_tools", "watches", "chat_size", "connections", "skills_off", "tasks"):
+    for name in ("tutorials_seen", "auto_approved_tools", "watches", "chat_size", "connections", "skills_off", "tasks",
+                 "phones"):
         if not isinstance(getattr(st, name), list):
             setattr(st, name, [])
-    for name in ("skin", "hat", "ui_style", "ui_accent", "ui_size", "ui_font", "cat_name"):
+    for name in ("skin", "hat", "ui_style", "ui_accent", "ui_size", "ui_font", "cat_name", "phone_pc_id", "chat_bg",
+                 "chat_bg_strength"):
         if not isinstance(getattr(st, name), str):
             setattr(st, name, getattr(fresh, name))
     st.chat_full = st.chat_full is True
     st.chat_panels = st.chat_panels is not False
     st.background_mode = st.background_mode is True
+    st.phone_on = st.phone_on is True
+    st.phones = [d for d in st.phones if isinstance(d, dict)]
     st.connections = [d for d in st.connections if isinstance(d, dict)]
     st.tasks = [d for d in st.tasks if isinstance(d, dict)]
     st.skills_off = [str(s) for s in st.skills_off if isinstance(s, str)]

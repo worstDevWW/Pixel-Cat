@@ -138,7 +138,11 @@ def autostart_enabled() -> bool:
 
 
 def set_autostart(enabled: bool) -> bool:
-    """Add/remove our HKCU Run entry (per-user, no admin rights needed)."""
+    """Add/remove our HKCU Run entry (per-user, no admin rights needed).  A test instance (PIXELCAT_INSTANCE)
+    never changes it - that would be the user's real cat."""
+    if INSTANCE:
+        log.info("autostart not changed (test instance %s)", INSTANCE)
+        return False
     try:
         import winreg
 

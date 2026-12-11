@@ -73,9 +73,14 @@ def read_text(path: Path) -> TextFile:
     return TextFile(path, text.replace("\r\n", "\n").replace("\r", "\n"), enc, newline, bom if enc != "utf-16" else b"")
 
 
-def write_text(tf: TextFile, text: str) -> None:
+def encode(tf: TextFile, text: str) -> bytes:
+    """The file's bytes for ``text`` - in its own encoding, BOM and line endings."""
     body = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", tf.newline)
-    data = tf.bom + body.encode(tf.encoding, errors="strict")
+    return tf.bom + body.encode(tf.encoding, errors="strict")
+
+
+def write_text(tf: TextFile, text: str) -> None:
+    data = encode(tf, text)
     tmp = tf.path.with_name(tf.path.name + ".pixelcat-tmp")
     tmp.write_bytes(data)
     tmp.replace(tf.path)   # atomic: the file is never half-written

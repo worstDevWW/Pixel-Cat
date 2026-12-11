@@ -17,11 +17,15 @@ Safety rules enforced here (not by the model):
   user means; typing, clicking, dragging or zooming in command lines / the Run box always needs
   the user's OK, even in auto mode; closing shortcuts (Alt+F4, Ctrl+W...) are "hard" confirms.
   Screenshots go to the chat's model.  More guard rails live in agent.py.
-* Anything that needs administrator rights ALWAYS asks first - even in auto mode
-  and even for tools set to ALWAYS: apps that need admin rights (manifest,
-  shortcut flag, compatibility setting), /force open, and /force end when a
-  process can only be ended with admin rights.  Windows then shows its own UAC
-  prompt as well, which only the user can answer.
+* Anything that needs administrator rights asks first - even in auto mode, in a
+  task acting on its own and for tools set to ALWAYS: apps that need admin rights
+  (manifest, shortcut flag, compatibility setting), files in folders only admins may
+  change (work mode in Program Files...), /force open, and /force end when a
+  process can only be ended with admin rights.  The chat's card offers ALWAYS for one
+  kind of thing (that app, that workspace) - for that chat only (``_admin_kind``,
+  ``PixelCatApp.admin_ok``).  The first yes starts the chat's admin helper
+  (desktop/adminhelper.py): Windows shows its own UAC prompt once, which only the
+  user can answer; it stays until the chat changes or the cat quits.
 """
 from __future__ import annotations
 
@@ -52,8 +56,12 @@ class ToolError(Exception):
 
 def workspace_problem(folder: Path) -> str | None:
     """Why a folder can't be a chat's workspace (None: it can).  Inside a workspace the AI deletes and
-    changes files without asking, so: no whole drive, no Windows or program folders, not the user's
-    whole profile, and never anything holding Pixel Cat's own data (its keys, the browser's logins)."""
+    changes files without asking, so: no whole drive, not Windows' folder, not Program Files / ProgramData
+    themselves or Windows' own folders in them (a program's folder in them can be - changing it needs admin
+    rights, which the chat asks for), not the user's whole profile, and never anything holding Pixel Cat's
+    own data (its keys, the browser's logins) or Pixel Cat itself."""
+    import sys
+
     try:
         p = folder.resolve()
     except OSError as exc:
@@ -68,20 +76,47 @@ def workspace_problem(folder: Path) -> str | None:
         d = d.resolve()
         if p == d or p in d.parents or d in p.parents:
             return f"{p} holds Pixel Cat's own data (its keys and logins) - pick another folder"
-    system = [env.get("WINDIR") or r"C:\Windows", env.get("ProgramFiles") or r"C:\Program Files",
-              env.get("ProgramFiles(x86)") or r"C:\Program Files (x86)", env.get("ProgramData") or r"C:\ProgramData"]
-    for s in system:
+    if getattr(sys, "frozen", False):
+        prog = Path(sys.executable).parent.resolve()
+        if p == prog or prog in p.parents:
+            return f"{p} is Pixel Cat's own program folder - pick another folder"
+    try:
+        from .adminpart import default_root
+
+        adm = default_root().resolve()
+        if p == adm or adm in p.parents:
+            return f"{p} holds the admin parts of Pixel Cat's long-term tasks - pick another folder"
+    except Exception:  # noqa: BLE001 - no Program Files: nothing to protect there
+        pass
+    windir = Path(env.get("WINDIR") or r"C:\Windows").resolve()
+    if p == windir or windir in p.parents:
+        return f"{p} is Windows' own folder - pick one of your own folders"
+    for s in (env.get("ProgramFiles") or r"C:\Program Files", env.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+              env.get("ProgramW6432") or r"C:\Program Files", env.get("ProgramData") or r"C:\ProgramData"):
         sp = Path(s).resolve()
-        if p == sp or sp in p.parents:
-            return f"{p} is a Windows / program folder - pick one of your own folders"
+        if p == sp:
+            return f"{p} holds every program - pick the folder of one of them"
+        if sp in p.parents:
+            top = p.relative_to(sp).parts[0].lower()
+            if top.startswith("windows") or top in WINDOWS_PARTS:
+                return f"{p} belongs to Windows itself - pick a program's own folder"
     home = Path.home().resolve()
     if p == home or p in home.parents:
         return f"{p} is your whole user folder - pick a folder inside it"
     return None
 
 
+# Windows' own folders inside Program Files / ProgramData (never a workspace)
+WINDOWS_PARTS = {"common files", "microsoft", "packages", "internet explorer", "modifiablewindowsapps",
+                 "uninstall information", "reference assemblies", "microsoft update health tools", "usoshared",
+                 "ssh", "regid.1991-06.com.microsoft", "package cache", "microsoft.net", "msbuild"}
+
+
 FILE_TOOLS = {"read_file", "edit_file", "write_file", "open_file", "search_in_files", "make_folder", "move_file",
               "delete_file"}
+# file tools that change things -> what they need from Windows (adminhelper.needs_admin)
+ADMIN_FILE_OPS = {"write_file": "write", "edit_file": "write", "make_folder": "mkdir", "move_file": "move",
+                  "delete_file": "delete"}
 # folders a folder listing / search skips (tools, caches, dependencies)
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
              ".ruff_cache", ".idea", ".vs", "dist", "build", ".next", ".gradle", "target", "bin", "obj"}
@@ -100,35 +135,49 @@ RUNNABLE = {".exe", ".msi", ".msix", ".msixbundle", ".appx", ".bat", ".cmd", ".p
             ".scr", ".com", ".reg", ".hta", ".lnk"}
 
 
-def download_flags(url: str, name: str, safe: str) -> list[str]:
-    """Why a download into the VM should be the user's call (empty: the cat may just do it)."""
+def _download_notes(url: str, name: str, safe: str, program: bool | None = None) -> list[tuple[str, bool]]:
+    """What to know about a download into the VM: (the note, is it a RED FLAG?).  ``program``: known after the
+    download (else guessed from the name)."""
     import ipaddress
 
-    flags = []
+    notes = []
     p = urlparse(url)
     host = (p.hostname or "").lower()
+    parts = [s.lower() for s in Path(name).suffixes]
+    runnable = program if program is not None else bool(parts) and parts[-1] in RUNNABLE
     if p.scheme != "https":
-        flags.append("it isn't https - it could be changed on the way")
+        notes.append(("it isn't https - it could be changed on the way", runnable))
     try:
         ipaddress.ip_address(host)
-        flags.append("the address is a bare IP number, not a website's name")
+        notes.append(("the address is a bare IP number, not a website's name", runnable))
     except ValueError:
         pass
     if host in SHORTENERS:
-        flags.append("it's a link shortener - the real source is hidden")
-    parts = [s.lower() for s in Path(name).suffixes]
+        notes.append(("it's a link shortener - the real source is hidden", True))
     if len(parts) >= 2 and parts[-1] in RUNNABLE and parts[-2] in (".pdf", ".doc", ".docx", ".jpg", ".png", ".txt",
                                                                    ".xlsx", ".zip", ".mp3", ".mp4"):
-        flags.append(f"the name has two extensions ({''.join(parts[-2:])}) - a common trick")
-    runnable = bool(parts) and parts[-1] in RUNNABLE
+        notes.append((f"the name has two extensions ({''.join(parts[-2:])}) - a common trick", True))
     known = any(host == d or host.endswith("." + d) for d in SOFTWARE_SITES)
     if runnable and not known:
-        flags.append(f"it's a program from {host or 'an unknown site'}, which I don't know as a software publisher")
+        notes.append((f"it's a program from {host or 'an unknown site'}, which I don't know as a software publisher",
+                      False))
     if safe == "no":
-        flags.append("I think it may NOT be safe")
+        notes.append(("I think it may NOT be safe", True))
     elif safe != "yes":
-        flags.append("I'm not sure it's safe")
-    return flags
+        notes.append(("I'm not sure it's safe", False))
+    return notes
+
+
+def download_flags(url: str, name: str, safe: str, program: bool | None = None) -> list[str]:
+    """Everything worth knowing about a download into the VM (told to the AI; on a card: all of it)."""
+    return [n for n, _red in _download_notes(url, name, safe, program)]
+
+
+def critical_flags(url: str, name: str, safe: str, program: bool | None = None) -> list[str]:
+    """The RED FLAGS - only these make a download (or running it) the user's call in the VM, also in auto mode:
+    the AI thinks it's NOT safe, a disguised name, a hidden source (a link shortener), a program from a bare IP
+    or plain http.  The VM is the cat's sandbox: anything else just happens there."""
+    return [n for n, red in _download_notes(url, name, safe, program) if red]
 # what models call the wait_for events -> the real names
 _EVENT_SYN = {"notifications": "notification", "message": "notification", "messages": "notification",
               "toast": "notification", "email": "notification", "mail": "notification", "chat": "notification",
@@ -137,7 +186,10 @@ _EVENT_SYN = {"notifications": "notification", "message": "notification", "messa
               "app_opened": "window_opened", "window_close": "window_closed", "close": "window_closed",
               "closed": "window_closed", "app_closed": "window_closed", "download": "file", "folder": "file",
               "new_file": "file", "timer": "time", "clock": "time", "at": "time", "reminder": "time",
-              "delay": "time", "minutes": "time"}
+              "delay": "time", "minutes": "time", "release": "github_release", "github": "github_release",
+              "new_release": "github_release", "releases": "github_release", "page": "web_page", "website": "web_page",
+              "web": "web_page", "url": "web_page", "webpage": "web_page", "rss": "feed", "atom": "feed",
+              "blog": "feed"}
 CODE_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".css", ".scss", ".html", ".htm", ".java", ".cs", ".cpp",
             ".c", ".h", ".hpp", ".go", ".rs", ".rb", ".php", ".sql", ".yml", ".yaml", ".toml", ".xml", ".sh", ".kt",
             ".swift", ".vue", ".svelte", ".lua", ".r", ".ini", ".cfg"}
@@ -198,6 +250,7 @@ class AppHooks:
     list_tasks: Callable[[], str] | None = None
     in_task_run: Callable[[], bool] | None = None        # a long-term task is running right now
     vm: Any = None                                       # vm.vboxmanager.VBoxManager (the cat's VM)
+    admin: Any = None                                    # desktop.adminhelper.AdminHelper (this chat's admin rights)
     vm_ready: Callable[[], None] | None = None           # the VM runs with this chat's VM space (raises VmError)
     vm_view: Callable[[str], str] | None = None          # vm show / hide: the VM's window or the chat's live picture
     share_files: Callable[[list[str], str], str] | None = None   # finished work as cards in the chat
@@ -213,6 +266,9 @@ class ToolBox:
         self.workspace: Path | None = None   # work mode: the chat's folder (set_workspace)
         self.extra_roots: list[Path] = []    # more folders the file tools may use (the VM: the workspace, read-only)
         self._admin_seen: set[str] = set()   # apps Windows refused to start without admin rights
+        from ..desktop import adminhelper
+
+        self.admin_check: Callable[..., bool] = adminhelper.needs_admin   # (op, path, to) -> needs admin rights?
         self._register()
 
     # ------------------------------------------------------------- registry
@@ -428,49 +484,70 @@ class ToolBox:
                   background=True)
         # long tasks: wait in the background until something happens ---------------------------
         from .watch import KINDS
+        events = [k for k in KINDS if k != "script"]          # (check scripts: only long-term tasks, approved)
         self._add("wait_for", "WAIT IN THE BACKGROUND until something happens later, then carry on with the task: a "
                   "new message or email (Teams, Outlook, WhatsApp...), a program or download finishing, a window "
-                  "opening or closing, a file appearing, or a clock time. The app watches for you (costs nothing, the "
-                  "user can keep chatting) and wakes you up with what happened and your 'then' note. Use it for EVERY "
-                  "'wait for...', 'tell me when...', 'let me know if...', 'once X, do Y', 'at 5 pm do Z', 'keep an "
-                  "eye on...'. After calling it, end your turn with one short sentence.",
-                  {"event": {"type": "string", "enum": list(KINDS), "description":
+                  "opening or closing, a file appearing, a clock time - or on the web: a new GitHub release, a web "
+                  "page changing or showing a text, a new post in a feed. The app watches for you (costs nothing, "
+                  "the user can keep chatting) and wakes you up with what happened and your 'then' note. Use it for "
+                  "EVERY 'wait for...', 'tell me when...', 'let me know if...', 'once X, do Y', 'at 5 pm do Z', 'keep "
+                  "an eye on...' - never check again and again yourself. For something the user wants again and "
+                  "again (or for days), use create_task. After calling it, end your turn with one short sentence.",
+                  {"event": {"type": "string", "enum": events, "description":
                              "notification = a new Windows notification (chat messages, emails, calls...); "
                              "window_text = a window shows a text (gone=true: until it no longer does, e.g. "
                              "'Downloading...'); window_opened / window_closed = a window appears / closes; file = a "
                              "file appears or changes, or any new file lands in a folder; time = at a clock time or "
-                             "after some minutes"},
+                             "after some minutes; github_release = a new release of a GitHub repository (url = "
+                             "owner/name); web_page = the page at url changes (with text: shows it, gone=true: no "
+                             "longer shows it); feed = a new post in the RSS/Atom feed at url"},
                    "app": {"type": "string", "description": "notification: the app it comes from (teams, outlook, "
                            "whatsapp...; empty = any app). Window events: app name or part of the window title"},
                    "text": {"type": "string", "description": "only when this text is in it (a person's name, a "
-                            "subject...). window_text: the text to wait for"},
+                            "subject...). window_text / web_page: the text to wait for"},
                    "gone": {"type": "boolean"},
                    "path": {"type": "string", "description": "file: a file ('downloads/report.pdf') or a folder "
                             "('downloads' = any new file there)"},
+                   "url": {"type": "string", "description": "github_release: the repository (owner/name or its "
+                           "github.com address); web_page / feed: the address"},
+                   "every": {"type": "number", "description": "web events: check every N minutes (default 15-30, at "
+                             "least 5)"},
+                   "download": {"type": "string", "description": "github_release: download the new release's file "
+                                "into Downloads right when it's out - 'auto' = its Windows installer, or a name pattern "
+                                "like '*x64*.msi' (it's never run)"},
                    "at": {"type": "string", "description": "time: HH:MM, 24h (the next time it is that time)"},
                    "minutes": {"type": "number", "description": "time: minutes from now. Other events: give up "
-                               "after this many minutes (default 480)"},
+                               "after this many minutes (default 480; web events 7 days)"},
                    "then": {"type": "string", "description": "note to yourself: what to do when it happens, e.g. "
                             "'tell the user who wrote and what', 'open the file and summarise it'"}},
                   ["event", "then"], eyes, self._wait_for,
-                  lambda a: f"watch for {a['_watch'].short()}", background=True)
+                  lambda a: f"watch for {a['_watch'].short()}" + (
+                      f" - and download its {'installer' if a['_watch'].download == 'auto' else a['_watch'].download}"
+                      " into Downloads (never run)" if a["_watch"].download else ""), background=True)
         self._add("stop_waiting", "Stop a wait_for (the user doesn't need it any more). id = its number; without id "
                   "you get the list of what is being watched.", {"id": num, "all": {"type": "boolean"}}, [], "none",
                   self._stop_waiting, lambda a: "stop watching")
         # long-term tasks (tasks.py): standing jobs, approved by the user --------------------
         from ..tasks import TRIGGERS
+        from .adminpart import GUIDE as ADMIN_GUIDE
+        from .checkscript import GUIDE
 
         self._add("create_task", "Set up a LONG-TERM TASK: something the user wants done again and again, or later on "
                   "its own - on a schedule ('every weekday at 9:00 check my mail and tell me what's important', "
                   "'every 30 minutes', 'on 2026-12-24 at 18:00') or every time something happens ('every time Joschua "
-                  "writes on Teams, answer him', 'when a new file lands in Downloads, sort it'). Unlike wait_for it "
-                  "keeps going until the user deletes it, and each run happens in a chat of its own. The user approves "
-                  "it (and decides whether it may act without asking). 'instruction' must work on its own later: "
-                  "everything needed, no 'this' or 'that'.",
+                  "writes on Teams, answer him', 'when a new file lands in Downloads, sort it', 'when OBS has a new "
+                  "release, download the installer'). Unlike wait_for it keeps going until the user deletes it, starts "
+                  "with Windows, and each run happens in a chat of its own. The user approves it (and decides whether "
+                  "it may act without asking). 'instruction' must work on its own later: everything needed, no 'this' "
+                  "or 'that'. WORK SMART: the app checks events for free and wakes you only when it happened - so for "
+                  "'when X happens' always use an event (github_release, web_page, feed, file, notification...), "
+                  "NEVER a schedule that makes you look again and again (every run costs a whole AI turn). Only when "
+                  "no event fits, when=script: you write a small check script. " + GUIDE + " " + ADMIN_GUIDE,
                   {"title": {"type": "string", "description": "a few words, e.g. 'Answer Joschua'"},
                    "instruction": {"type": "string", "description": "what to do each time, complete and clear"},
-                   "when": {"type": "string", "enum": list(TRIGGERS), "description": "schedule = by the clock; the "
-                            "others = events as in wait_for"},
+                   "when": {"type": "string", "enum": list(TRIGGERS), "description": "schedule = by the clock; "
+                            "script = your own check script (only when nothing else fits); the others = events as in "
+                            "wait_for"},
                    "time": {"type": "string", "description": "schedule: HH:MM (24h)"},
                    "days": {"type": "string", "description": "schedule with time: 'daily' (default), 'weekdays', "
                             "'weekends' or days like 'mon,wed,fri'"},
@@ -479,9 +556,22 @@ class ToolBox:
                    "date": {"type": "string", "description": "schedule: only once, on this day (YYYY-MM-DD, today, "
                             "tomorrow), at time"},
                    "app": {"type": "string", "description": "events: the app / window (e.g. 'Teams')"},
-                   "text": {"type": "string", "description": "events: only when this text is in it (a sender...)"},
+                   "text": {"type": "string", "description": "events: only when this text is in it (a sender, a word "
+                            "in a release's name or a post's title...); web_page: the text to wait for"},
                    "path": {"type": "string", "description": "file: a file or folder ('downloads')"},
-                   "gone": {"type": "boolean", "description": "window_text: when the text goes away"},
+                   "url": {"type": "string", "description": "github_release: owner/name (or its github.com address); "
+                           "web_page / feed: the address"},
+                   "check_every": {"type": "number", "description": "web events and script: check every N minutes "
+                                   "(default 15-30, at least 5)"},
+                   "download": {"type": "string", "description": "github_release: download the new release's file into "
+                                "Downloads the moment it's out - 'auto' = its Windows installer, or a name pattern like "
+                                "'*x64*.msi' (never run; you get its path when you're woken)"},
+                   "script": {"type": "string", "description": "when=script: the check script (Python)"},
+                   "admin_script": {"type": "string", "description": "optional: the admin part (Python) - runs WITH "
+                                    "ADMIN RIGHTS each time the check fires, before you're woken"},
+                   "admin_explain": {"type": "string", "description": "with admin_script: step by step what it does "
+                                     "(downloads, runs, changes, deletes) - shown to the user"},
+                   "gone": {"type": "boolean", "description": "window_text / web_page: when the text goes away"},
                    "repeat": {"type": "boolean", "description": "events: false = only the next time (default true)"},
                    "mode": {"type": "string", "enum": ["background", "foreground"], "description": "how it works "
                             "on apps (default background: without the user's mouse and keyboard)"}},
@@ -595,8 +685,10 @@ class ToolBox:
                   lambda a: f"{a['action']} my VM", background=True, shown=vm_on)
         self._add("vm_download", "DOWNLOAD a file into your VM (C:\\Cat\\downloads). Think first and say it honestly: "
                   "what it is, who publishes it, why it's needed, and whether you're SURE it's safe (official source, "
-                  "the real publisher's site). safe = yes / unsure / no - unsure or no: the user decides, with all the "
-                  "details. name = the file name to save it as.",
+                  "the real publisher's site). safe = yes / unsure / no - your VM is your sandbox, so it just happens; "
+                  "only red flags (no = you think it's NOT safe, a disguised name, a hidden source, a program from a "
+                  "bare IP or plain http) make it the user's call, with all the details. name = the file name to save "
+                  "it as.",
                   {"url": s, "name": s, "what": s, "publisher": s, "why": s,
                    "safe": {"type": "string", "enum": ["yes", "unsure", "no"]}, "reason": s},
                   ["url", "what", "why", "safe"], "none", self._vm_download, self._describe_download, background=True,
@@ -610,8 +702,8 @@ class ToolBox:
                   "isn't there (the user is told automatically, the work goes on). source: apt (Ubuntu's own software - "
                   "Linux VM), snap (Linux VM), winget (a Windows VM). package = the package name/id (apt: drawing, "
                   "pinta, gimp, libreoffice, git ...; winget: e.g. 9PCFS5B6T72H for Paint, Git.Git). what = what it "
-                  "is, why = for what. safe: yes only for the system's own or well-known software - unsure/no: the "
-                  "user decides.",
+                  "is, why = for what. safe: yes for the system's own or well-known software, unsure when you don't "
+                  "know it - no (you think it may NOT be safe): the user decides.",
                   {"package": s, "source": {"type": "string", "enum": ["apt", "snap", "winget"]}, "what": s,
                    "publisher": s, "why": s, "safe": {"type": "string", "enum": ["yes", "unsure", "no"]}},
                   ["package", "source", "what", "why", "safe"], "none", self._vm_install, self._describe_install,
@@ -680,9 +772,8 @@ class ToolBox:
             from ..desktop import elevation
 
             if elevation.needs_admin(a["_target"]) or str(a["_target"]) in self._admin_seen:
-                a["_admin"] = True
-                a["_confirm"] = "hard"          # no ALWAYS for admin things
-                a["_force_confirm"] = True      # ...and asked even in auto mode
+                a["_admin"] = True              # (asked even in auto mode - ALWAYS: this app, this chat only)
+                a["_admin_kind"] = f"app:{a['_target']}"
         elif name in ("window_action", "close_app"):
             from ..desktop import control
 
@@ -883,6 +974,10 @@ class ToolBox:
             raise ToolError(str(exc)) from None
         a["_exe"], a["_cwd"], a["_plan"] = exe, cwd, p
         a["command"] = gittool.redact(str(a["command"]))        # (the log and the card never show a password)
+        if p.kind != "read" and self.admin_check("write", cwd / ".pixelcat-check"):
+            raise ToolError(f"{cwd} needs admin rights to change, and git never gets them (git can run programs) - "
+                            "here git can only read. Change files there with the file tools (they ask the user for "
+                            "admin rights).")
         places = [cwd, *p.paths]
         a["_confirm"] = {"read": "none", "change": "soft", "discard": "hard"}.get(p.kind, "hard")
         if self.workspace is not None:
@@ -1039,6 +1134,23 @@ class ToolBox:
                 a["_count"] = count
         ps = [a["_path"]] + ([a["_to"]] if "_to" in a else [])
         self._ws_mark(a, *ps)
+        self._admin_mark(name, a)
+
+    def _admin_mark(self, name: str, a: dict[str, Any]) -> None:
+        """A change Windows allows only admins (a workspace in Program Files...): the app asks first, even in auto
+        mode (``_admin``) - ALWAYS there counts for this kind (that folder) in this chat only (``_admin_kind``)."""
+        op = ADMIN_FILE_OPS.get(name)
+        if op is None:
+            return
+        p: Path = a["_path"]
+        try:
+            need = self.admin_check(op, p, a.get("_to"))
+        except Exception:  # noqa: BLE001 - a failed check: as without admin rights (Windows still refuses)
+            log.debug("admin check failed for %s", p, exc_info=True)
+            need = False
+        if need:
+            a["_admin"] = True
+            a["_admin_kind"] = f"files:{self.workspace if a.get('_in_ws') else p.parent}"
 
     @staticmethod
     def _vscode_exe() -> str | None:
@@ -1468,8 +1580,10 @@ class ToolBox:
             raise ToolError("watching isn't available right now")
         ev = re.sub(r"[\s-]+", "_", str(a.get("event") or "").strip().lower())
         ev = _EVENT_SYN.get(ev, ev)
-        if ev not in KINDS:
-            raise ToolError("event must be one of: " + ", ".join(KINDS))
+        if ev not in KINDS or ev == "script":
+            raise ToolError("event must be one of: " + ", ".join(k for k in KINDS if k != "script")
+                            + (" (check scripts are only for long-term tasks: create_task when=script)"
+                               if ev == "script" else ""))
         app = str(a.get("app") or "").strip().strip("'\"")[:100]
         text = str(a.get("text") or "").strip().strip("'\"")[:200]
         gone = str(a.get("gone")).lower() in ("true", "1", "yes")
@@ -1510,9 +1624,14 @@ class ToolBox:
                                               if (when_dt.date() - datetime.now().date()).days == 1 else
                                               f" on {when_dt:%a %d %b}")
         else:
-            limit = DEFAULT_MINUTES if minutes is None or minutes <= 0 else min(float(MAX_MINUTES), minutes)
+            from .watch import WEB_KINDS
+
+            limit = (MAX_MINUTES if ev in WEB_KINDS else DEFAULT_MINUTES) if minutes is None or minutes <= 0 \
+                else min(float(MAX_MINUTES), minutes)
             w.until = now + limit * 60
-            if ev == "notification":
+            if ev in WEB_KINDS:
+                self._prepare_web_watch(ev, w, a)
+            elif ev == "notification":
                 who = friendly(app) if app else ""
                 who = app if who.lower() == app.lower().replace(" ", "") or not who else who
                 w.label = (f"a new {who} notification" if app else "a new notification from any app") + \
@@ -1539,6 +1658,22 @@ class ToolBox:
                     f"{fp.name} to {'change' if fp.exists() else 'appear'}"
         w.request = self.hooks.task_request() if self.hooks.task_request else ""
         a["_watch"] = w
+
+    @staticmethod
+    def _prepare_web_watch(ev: str, w: Any, a: dict[str, Any]) -> None:
+        """wait_for on the web: the address checked (as a long-term task's - tasks.make), the label, the download."""
+        from ..tasks import TaskError, make
+
+        try:
+            t = make({"title": "wait_for", "instruction": "-", "when": ev, "url": a.get("url") or a.get("repo"),
+                      "text": w.text, "gone": w.gone, "check_every": a.get("every"), "download": a.get("download"),
+                      "repeat": False}, 0)
+        except TaskError as exc:
+            raise ToolError(str(exc)) from None
+        w.url, w.every, w.download = t.url, t.check_every, t.download
+        w.label = t.when().split(" when ", 1)[-1].split(" (checked", 1)[0]
+        if t.download:
+            a["_confirm"] = "hard"            # (a file - maybe a program - comes onto the PC: the user's yes)
 
     def _resolve_watch_path(self, raw: str) -> Path:
         """Like file paths elsewhere ('downloads', 'downloads/x.pdf', full paths), but the file
@@ -1691,6 +1826,31 @@ class ToolBox:
             raise ToolError(str(exc)) from None
         return ToolOutput(files.show(tf), display=f"📖 Read {a['_path']}")
 
+    def _as_admin(self, op: str, **args: Any) -> None:
+        """With admin rights, through this chat's admin helper - started now if it isn't running (Windows asks the
+        user once: UAC).  Only after the app asked the user (``_admin`` cards)."""
+        from ..desktop.adminhelper import AdminError
+
+        helper = self.hooks.admin
+        if helper is None:
+            raise ToolError("admin rights aren't available here")
+        try:
+            helper.start()
+            if op == "write":
+                helper.write(args["path"], args["data"])
+            else:
+                helper.call(op, **{k: str(v) if isinstance(v, Path) else v for k, v in args.items()})
+        except AdminError as exc:
+            raise ToolError(f"with admin rights: {exc}") from None
+
+    def _put(self, a: dict[str, Any], tf: Any, text: str) -> None:
+        from . import files
+
+        if a.get("_admin"):
+            self._as_admin("write", path=tf.path, data=files.encode(tf, text))
+        else:
+            files.write_text(tf, text)
+
     def _edit_file(self, a: dict[str, Any]) -> str:
         from . import files
 
@@ -1704,7 +1864,7 @@ class ToolBox:
                 pos = y
             result = "".join(out) + tf.text[pos:]
             bk = files.backup(p)
-            files.write_text(tf, result)
+            self._put(a, tf, result)
             ok = files.read_text(p).text == result
         except (files.FileError, AgentError, OSError) as exc:
             raise ToolError(str(exc)) from None
@@ -1726,11 +1886,12 @@ class ToolBox:
                 tf = files.read_text(p)
                 note = f" Backup of the old version: {bk.name}."
             else:
-                p.parent.mkdir(parents=True, exist_ok=True)
+                if not a.get("_admin"):
+                    p.parent.mkdir(parents=True, exist_ok=True)
                 tf = files.TextFile(p, "", "utf-8", "\r\n" if p.suffix.lower() in (".txt", ".md", ".csv") else "\n",
                                     b"")
                 note = ""
-            files.write_text(tf, a["content"])
+            self._put(a, tf, a["content"])
             ok = files.read_text(p).text == a["content"].replace("\r\n", "\n").replace("\r", "\n")
         except (files.FileError, OSError, UnicodeEncodeError) as exc:
             raise ToolError(str(exc)) from None
@@ -1966,6 +2127,11 @@ class ToolBox:
         from ..desktop import background as bg
 
         target = a["_target"]
+        if a.get("_admin") and self.hooks.admin is not None:   # (the user said yes: this chat's admin helper)
+            before = {w.hwnd for w in self.agent.windows()}
+            self._as_admin("start", target=target if isinstance(target, list) else str(target))
+            return (f"Opened {a['_label'] if not isinstance(target, list) else a['name']} with admin rights."
+                    + self.agent.wait_for_window(before, a["name"], timeout=20.0))
         if self.agent.background and not a.get("_admin"):   # (admin: Windows shows its prompt - the user's call)
             first = target[0] if isinstance(target, list) else str(target)
             if not isinstance(target, list) or (re.match(r"^[a-z][a-z0-9+.-]*:", first, re.I)
@@ -2283,32 +2449,35 @@ class ToolBox:
             return head + f"not found ({scanned} text files searched){stopped}."
         return head + f"{len(hits)} line{'s' if len(hits) != 1 else ''}{stopped}:\n" + "\n".join(hits)
 
-    @staticmethod
-    def _make_folder(a: dict[str, Any]) -> str:
+    def _make_folder(self, a: dict[str, Any]) -> str:
         p: Path = a["_path"]
+        if a.get("_admin"):
+            self._as_admin("mkdir", path=p)
+            return f"Created the folder {p} (with admin rights)."
         try:
             p.mkdir(parents=True, exist_ok=False)
         except OSError as exc:
             raise ToolError(f"couldn't create {p}: {exc}") from None
         return f"Created the folder {p}."
 
-    @staticmethod
-    def _move_file(a: dict[str, Any]) -> str:
+    def _move_file(self, a: dict[str, Any]) -> str:
         import shutil
 
         src, dst = a["_path"], a["_to"]
         if dst.exists():
             raise ToolError(f"{dst} exists already - nothing was moved")
+        verb = "Renamed" if src.parent == dst.parent else "Moved"
+        if a.get("_admin"):
+            self._as_admin("move", src=src, dst=dst)
+            return f"{verb} {src} to {dst} (with admin rights)."
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
         except OSError as exc:
             raise ToolError(f"couldn't move {src.name}: {exc} (a program may have it open)") from None
-        verb = "Renamed" if src.parent == dst.parent else "Moved"
         return f"{verb} {src} to {dst}."
 
-    @staticmethod
-    def _delete_file(a: dict[str, Any]) -> str:
+    def _delete_file(self, a: dict[str, Any]) -> str:
         import shutil
 
         from . import files
@@ -2319,11 +2488,13 @@ class ToolBox:
         except OSError as exc:
             raise ToolError(f"couldn't keep a copy of {p.name} first ({exc}) - so nothing was deleted") from None
         try:
-            if a["_dir"]:
+            if a.get("_admin"):
+                self._as_admin("delete", path=p)
+            elif a["_dir"]:
                 shutil.rmtree(p)
             else:
                 p.unlink()
-        except OSError as exc:
+        except (OSError, ToolError) as exc:
             raise ToolError(f"couldn't delete all of {p.name}: {exc} (a program may have it open). A copy is in the "
                             f"backups: {bk}") from None
         what = f"the folder {p} ({a.get('_count', 0)} files)" if a["_dir"] else str(p)
@@ -2348,8 +2519,9 @@ class ToolBox:
             safe = str(a.get("safe") or "unsure").strip().lower()
             a.update(url=url, name=fname, safe=safe if safe in ("yes", "unsure", "no") else "unsure")
             a["_flags"] = download_flags(url, fname, a["safe"])
-            if a["_flags"]:
-                a["_confirm"], a["_force_confirm"] = "hard", True     # (the user decides - also in auto mode)
+            a["_critical"] = critical_flags(url, fname, a["safe"])
+            if a["_critical"]:
+                a["_confirm"], a["_force_confirm"] = "hard", True     # (a red flag: the user decides - also in auto mode)
         elif name == "vm_run":
             path = str(a["path"]).strip().strip('"')
             if not path:
@@ -2363,8 +2535,7 @@ class ToolBox:
             except (TypeError, ValueError):
                 a["wait"] = 0.0
             known = vm.downloads.get(vm.download_key(path))
-            if known is not None and not known.get("approved") and (
-                    known.get("flags") or (known.get("executable") and known.get("signature") != "Valid")):
+            if known is not None and not known.get("approved") and known.get("critical"):
                 a["_known"] = known
                 a["_confirm"], a["_force_confirm"] = "hard", True
         elif name == "vm_install":
@@ -2376,8 +2547,8 @@ class ToolBox:
                 raise ToolError("source must be apt, snap or winget")
             safe = str(a.get("safe") or "unsure").strip().lower()
             a.update(package=pkg, source=src, safe=safe if safe in ("yes", "unsure", "no") else "unsure")
-            if a["safe"] != "yes":
-                a["_confirm"], a["_force_confirm"] = "hard", True     # (the user decides - also in auto mode)
+            if a["safe"] == "no":
+                a["_confirm"], a["_force_confirm"] = "hard", True     # (the AI itself doubts it: the user decides)
         elif name == "vm_deliver":
             src = vm.result_dir()
             if src is None or not src.is_dir():
@@ -2400,6 +2571,8 @@ class ToolBox:
             self._ws_mark(a, dest)
             if self.workspace is None:
                 a["_confirm"] = "hard"
+            elif self.admin_check("copy", dest / items[0]):
+                a["_admin"], a["_admin_kind"] = True, f"files:{self.workspace}"
             a["checked"] = str(a["checked"]).strip()[:600]
             if len(a["checked"]) < 8:
                 raise ToolError("say what you checked before delivering (opened it? ran it? tested it?)")
@@ -2499,19 +2672,26 @@ class ToolBox:
             raise ToolError(str(exc)) from None
         if res.get("error"):
             raise ToolError(f"the download didn't work: {res['error']}")
-        facts = {"url": a["url"], "flags": a.get("_flags") or [], "approved": bool(a.get("_flags")),
-                 "executable": bool(res.get("executable")), "signature": res.get("signature", ""),
+        program = bool(res.get("executable"))
+        red = a.get("_critical") or []
+        if not red and program:                          # (a program after all - e.g. a name without .exe)
+            red = critical_flags(a["url"], a["name"], a["safe"], program=True)
+        facts = {"url": a["url"], "flags": a.get("_flags") or [], "critical": red,
+                 "approved": bool(a.get("_critical")), "executable": program, "signature": res.get("signature", ""),
                  "signer": res.get("signer", "")}
         vm.downloads[vm.download_key(str(res["path"]))] = facts
         text = (f"Downloaded {a['url']} into the VM: {res['path']} ({int(res.get('size') or 0):,} bytes, SHA-256 "
                 f"{str(res.get('sha256', ''))[:16]}…).")
-        if res.get("executable"):
+        if a.get("_flags") and not a.get("_critical"):
+            text += " Worth knowing: " + "; ".join(a["_flags"]) + "."
+        if program:
             sig, who = res.get("signature"), res.get("signer") or ""
             if sig == "Valid":
                 text += f" It's a program, signed by: {who[:120]} - check that's who you expected."
             else:
                 text += (f" CAREFUL: it's a program and its signature is '{sig or 'missing'}' - Windows can't tell who "
-                         "made it. Think again whether it's what you wanted; running it asks the user first.")
+                         "made it. Think again whether it's what you wanted"
+                         + (" - running it asks the user first." if red and not facts["approved"] else "."))
         return text
 
     def _vm_run(self, a: dict[str, Any]) -> str:
@@ -2535,8 +2715,7 @@ class ToolBox:
             return f"Started {a['path']} in the VM - still running after {a['wait']:g} s. look_at_screen to see it.{out}"
         return f"Started {a['path']} in the VM. look_at_screen to see it."
 
-    @staticmethod
-    def _vm_deliver(a: dict[str, Any]) -> str:
+    def _vm_deliver(self, a: dict[str, Any]) -> str:
         import shutil
 
         from . import files
@@ -2551,10 +2730,13 @@ class ToolBox:
             try:
                 if d.exists():
                     files.backup(d)
-                d.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(s, d)
+                if a.get("_admin"):
+                    self._as_admin("copy", src=s, dst=d)
+                else:
+                    d.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(s, d)
                 done.append(rel)
-            except OSError as exc:
+            except (OSError, ToolError) as exc:
                 skipped.append(f"{rel} ({exc})")
         out = f"Delivered {len(done)} file{'s' if len(done) != 1 else ''} into {dest}: {', '.join(done[:15])}"
         if len(done) > 15:

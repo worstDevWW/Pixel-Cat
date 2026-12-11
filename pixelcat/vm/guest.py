@@ -113,6 +113,7 @@ class GuestAgent:
             self._clipboard, os.getpid()))
         self.toolbox.set_workspace(space)
         self.toolbox.extra_roots = [workspace]            # (read-only; its folder may come and go with the chat)
+        self.toolbox.admin_check = lambda *_a: False       # (the VM's own rights - never an admin helper)
         self.agent = self.toolbox.agent
         self.agent.background = False              # (the VM's own mouse and keyboard - nobody else's)
         self.agent.cancel = self.cancel

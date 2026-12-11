@@ -237,7 +237,7 @@ class Files(BaseHTTPRequestHandler):
 
 def unit_checks() -> None:
     from pixelcat import installer, paths
-    from pixelcat.llm.tools import download_flags
+    from pixelcat.llm.tools import critical_flags, download_flags
     from pixelcat.vm import profiles, vbox
     from pixelcat.vm.vbox import VBoxAvailability, VBoxError
 
@@ -284,6 +284,16 @@ def unit_checks() -> None:
                                                                                    "b.pdf.exe", "yes")
           and download_flags("https://www.python.org/ftp/python.exe", "python.exe", "yes") == []
           and download_flags("https://www.python.org/ftp/python.exe", "python.exe", "unsure") != [])
+    red = {"program over http from a bare IP": critical_flags("http://1.2.3.4/x.exe", "x.exe", "yes"),
+           "shortener": critical_flags("https://bit.ly/abc", "a", "yes"),
+           "double extension": critical_flags("https://a.com/b.pdf.exe", "b.pdf.exe", "yes"),
+           "the AI says not safe": critical_flags("https://a.com/x.zip", "x.zip", "no"),
+           "a program after all": critical_flags("http://1.2.3.4/tool", "tool", "yes", program=True)}
+    calm = {"unsure": critical_flags("https://unknown.example/tool.exe", "tool.exe", "unsure"),
+            "a document over http": critical_flags("http://1.2.3.4/notes.txt", "notes.txt", "unsure")}
+    check("the VM is the cat's sandbox - only red flags are the user's call (the AI says NOT safe, a disguised name, a "
+          "hidden source, a program from a bare IP or plain http); unsure, unknown sites and documents just happen",
+          all(red.values()) and not any(calm.values()), f"{red} {calm}")
     # Setup's VM part
     lay = installer.layout()
     missing = VBoxAvailability(installed=False, virtualization=True, can_elevate="password")
@@ -538,13 +548,20 @@ def main() -> int:  # noqa: C901 - one long story, like the other tests
               last_tool()[:120])
         ai_calls("vm_download", {"url": f"http://127.0.0.1:{port}/notes.txt", "what": "notes", "why": "x",
                                  "safe": "unsure"})
-        check("an unsure download asks too", chat._confirm_cb is not None and "NOT sure" in chat.confirm_label.text())
-        answer("no")
+        notes = pet.vm.spaces.folder(sp.id) / "downloads" / "notes.txt"
+        check("an unsure download of a document just happens in the VM (no card - its sandbox); the AI hears what's "
+              "worth knowing", chat._confirm_cb is None and notes.is_file() and "Worth knowing" in last_tool()
+              and "not sure" in last_tool(), last_tool()[:160])
         pet.vm.downloads[key]["approved"] = False
-        pet.vm.downloads[key]["flags"] = []
+        pet.vm.downloads[key]["critical"] = []
         pet.vm.downloads[key]["signature"] = "NotSigned"
+        ai_calls("vm_run", {"path": key, "wait": 5})
+        check("running an unsigned program without red flags: no card in the VM", chat._confirm_cb is None
+              and "Ran" in last_tool(), last_tool()[:120])
+        pet.vm.downloads[key]["critical"] = ["it isn't https - it could be changed on the way"]
         ai_calls("vm_run", {"path": key})
-        check("running an unsigned program asks the user (also in auto mode)", chat._confirm_cb is not None)
+        check("...a program with red flags the user didn't approve yet asks (also in auto mode)",
+              chat._confirm_cb is not None)
         answer("no")
         pet.saved.auto_mode = False
         end()

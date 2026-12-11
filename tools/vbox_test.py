@@ -815,8 +815,11 @@ def tools_and_prompt() -> None:
                                        "safe": "yes"})
     _s, b = box.prepare("vm_install", {"package": "sketchy", "source": "snap", "what": "?", "why": "x",
                                        "safe": "unsure"})
-    check("vm_install: sure -> no card; unsure -> the user decides (also in auto mode)", not a.get("_force_confirm")
-          and b.get("_force_confirm") and b.get("_confirm") == "hard")
+    _s, c = box.prepare("vm_install", {"package": "sketchy", "source": "snap", "what": "?", "why": "x",
+                                       "safe": "no"})
+    check("vm_install: sure or unsure -> no card (the VM is the cat's sandbox); 'not safe' -> the user decides (also "
+          "in auto mode)", not a.get("_force_confirm") and not b.get("_force_confirm") and c.get("_force_confirm")
+          and c.get("_confirm") == "hard")
     lin = prompt.extras([], [], "", "you have your own VM (Ubuntu).", "vbox_linux")
     win = prompt.extras([], [], "", "you have your own VM (Windows).", "vbox_windows")
     check("prompt: each VM described as it is", "UBUNTU LINUX" in lin and "/home/cat/Cat" in lin and "vm_install" in lin

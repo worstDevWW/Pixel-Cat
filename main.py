@@ -41,7 +41,32 @@ def main() -> int:
     parser.add_argument("--vm-agent", metavar="LINK", default="",
                         help="the cat's agent inside its Windows VM (only runs inside the cat's VirtualBox VM)")
     parser.add_argument("--vm-dry", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--admin-helper", nargs=2, metavar=("PIPE", "PID"), help=argparse.SUPPRESS)
+    parser.add_argument("--run-check", metavar="SCRIPT", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--run-admin", metavar="TASK", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--admin-part", nargs="+", metavar="ARG", help=argparse.SUPPRESS)
+    parser.add_argument("--admin-root", metavar="DIR", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.run_admin:                       # (a long-term task's admin part - its scheduled task, elevated)
+        from pixelcat.llm import adminpart
+
+        return adminpart.run_main(args.run_admin, args.admin_root)
+
+    if args.admin_part:                      # (setting admin parts up / removing them - after Windows' admin prompt)
+        from pixelcat.llm import adminpart
+
+        return adminpart.main(args.admin_part, args.admin_root)
+
+    if args.run_check:                       # (a long-term task's check script, approved by the user - one run)
+        from pixelcat.llm import checkscript
+
+        return checkscript.main(args.run_check)
+
+    if args.admin_helper:                    # (one chat's admin rights, started by the cat after the user's yes)
+        from pixelcat.desktop import adminhelper
+
+        return adminhelper.serve(args.admin_helper[0], int(args.admin_helper[1]))
 
     from pixelcat import paths
     from pixelcat.desktop import system, win32

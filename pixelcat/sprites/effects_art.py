@@ -156,6 +156,7 @@ ICONS: dict[str, list[str]] = {
     "folder_on": ["       ", "yyy    ", "yyyyyyy", "yyyyyyy", "yyyyyyy", "yyyyyyy", "       "],  # chat: work mode
     "folder_off": ["       ", "ggg    ", "ggggggg", "g     g", "g     g", "ggggggg", "       "],
     "vm": ["wwwwwww", "wBBBBBw", "wBeBBBw", "wBBBBBw", "wwwwwww", "   w   ", " wwwww "],          # the cat's VM
+"phone": [" wwwww ", " wBBBw ", " wBBBw ", " wBBBw ", " wBBBw ", " wwkww ", " wwwww "],    # Settings -> Phone
     "usage": ["       ", "     w ", "     w ", "   w w ", "   w w ", " w w w ", " w w w "],      # chat: usage
     "usage_hot": ["       ", "     a ", "     a ", "   y a ", "   y a ", " e y a ", " e y a "],  # ...almost full
     "dot": ["       ", "       ", "  www  ", "  www  ", "  www  ", "       ", "       "],
@@ -175,6 +176,7 @@ ICONS: dict[str, list[str]] = {
     "star": ["   y   ", "  yyy  ", "yyylyyy", " yyyyy ", " yy yy ", "yy   yy", "       "],
     "hat": ["       ", " BBBBB ", " BBBBB ", " BBBBB ", " rrrrr ", "BBBBBBB", "       "],
     "skin": ["o     o", "oo   oo", "ooooooo", "okoooko", "ooopooo", " ooooo ", "       "],
+    "picture": ["wwwwwww", "wBBBByw", "wBBBBBw", "wBBeBBw", "wBeeeBw", "weeeeew", "wwwwwww"],   # chat backgrounds
 }
 
 

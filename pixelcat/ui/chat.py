@@ -37,8 +37,9 @@ from ..desktop import win32
 from ..sprites.library import SpriteLibrary
 from . import theme
 from .attachments import MAX_FILES, AttachError, Attachment, from_image, read_file
+from .backdrops import Backdrop
 from .geometry import Rect, phys_to_qt, place_near
-from .sidepanels import FilesPanel, MusicPanel, UsagePanel
+from .sidepanels import FilesPanel, MusicPanel, TodoPanel, UsagePanel
 
 
 @dataclass
@@ -222,6 +223,31 @@ class _Composer(QPlainTextEdit):
             self.fit()                              # (another size or style: another line height)
 
 
+class _ChatView(QTextBrowser):
+    """The messages, over the chat's background (Settings -> Chat background): the picture stays where it is
+    while the text scrolls over it."""
+
+    def __init__(self, backdrop: Backdrop) -> None:
+        super().__init__()
+        self.backdrop = backdrop
+
+    def paintEvent(self, e: QPaintEvent) -> None:  # noqa: N802
+        if self.backdrop.active:
+            vp = self.viewport()
+            pm = self.backdrop.pixmap(vp.width(), vp.height(), vp.devicePixelRatioF())
+            if pm is not None:
+                p = QPainter(vp)
+                p.drawPixmap(0, 0, pm)
+                p.end()
+        super().paintEvent(e)
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802
+        if self.backdrop.active:
+            self.viewport().update()          # (shifting the pixels would move the picture along with the text)
+        else:
+            super().scrollContentsBy(dx, dy)
+
+
 class ChatWindow(QWidget):
     send_requested = Signal(str)            # the text (attachments: take_outgoing)
     stop_requested = Signal()
@@ -282,6 +308,9 @@ class ChatWindow(QWidget):
         self._grips: dict[str, _Grip] = {}
         self._busy = False
         self._confirm_cb: Callable[[bool], None] | None = None
+        self._card_seq = 0                        # every card gets a number: an answer from the phone names its card
+        self.confirm_info: dict | None = None     # the Yes/No card that waits: {id, text, always, yes} (for the phone)
+        self.choice_info: dict | None = None      # the card with its own answers: {id, html, options}
         self._dirty = False
         self._shown: list[tuple[str, str]] = []   # messages currently in the view
         self._starts: list[int] = []              # where each of them starts in the document
@@ -293,7 +322,8 @@ class ChatWindow(QWidget):
         self._render_timer.setInterval(70)
         self._render_timer.timeout.connect(self._flush)
 
-        self.view = QTextBrowser()
+        self.backdrop = Backdrop()                # the picture behind the messages (Settings -> Chat background)
+        self.view = _ChatView(self.backdrop)
         self.view.setOpenExternalLinks(False)
         self.view.setOpenLinks(False)
         self.view.anchorClicked.connect(self._open_link)
@@ -477,11 +507,15 @@ class ChatWindow(QWidget):
         self.files_panel = FilesPanel(sprites)
         self.files_panel.path_action.connect(self._tree_action)
         self.files_panel.choose_folder.connect(self.work_toggled.emit)      # (work mode off: it picks a folder)
+        self.todo_panel = TodoPanel(sprites)        # (the user's own to-do lists - the app binds its store)
+        self.todo_panel.open_chat.connect(self.history_open.emit)
+        self.todo_panel.collapsed_changed.connect(lambda _c: self._left_stretch())
         self.left_panel = QWidget()
         self._left = QVBoxLayout(self.left_panel)
         self._left.setContentsMargins(0, 0, 0, 0)
+        self._left.addWidget(self.todo_panel, 1)
         self._left.addWidget(self.files_panel, 0)
-        self._left.addStretch(1)
+        self._left.addStretch(0)
         self.right_panel = QWidget()
         self._right = QVBoxLayout(self.right_panel)
         self._right.setContentsMargins(0, 0, 0, 0)
@@ -531,6 +565,7 @@ class ChatWindow(QWidget):
         if getattr(self, "workspace", None):
             self.set_workspace(self.workspace)
         self._style_model_btn()
+        self._style_view()
         if getattr(self, "_watch_items", None):
             self.set_watches(self._watch_items)
         self.lay.setContentsMargins(5 * u, (7 + 8) * u, 6 * u, 6 * u)
@@ -540,6 +575,7 @@ class ChatWindow(QWidget):
         self.music.apply_scale(u, self.font_px)
         self.usage_panel.apply_scale(u, self.font_px)
         self.files_panel.apply_scale(u, self.font_px)
+        self.todo_panel.apply_scale(u, self.font_px)
         self._comp_lay.setContentsMargins(3 * u, 2 * u, 2 * u, 2 * u)
         self._comp_lay.setSpacing(u)
         self._files_lay.setSpacing(2 * u)
@@ -859,6 +895,14 @@ class ChatWindow(QWidget):
         self.background = on
         self._sync_chips()
 
+    def _left_stretch(self) -> None:
+        """The left side: an open to-do list and a workspace tree share the height; folded up / a hint stay small."""
+        todo = 0 if self.todo_panel.collapsed else 1
+        files = 1 if self.files_panel.folder else 0
+        self._left.setStretch(0, todo)
+        self._left.setStretch(1, files)
+        self._left.setStretch(2, 0 if todo or files else 1)
+
     def set_workspace(self, folder: str | None) -> None:
         """Work mode: the chat's workspace folder (None: chat mode) - the Work chip and the bar above
         the message box (Change / Back to chat)."""
@@ -866,8 +910,7 @@ class ChatWindow(QWidget):
         self._sync_chips()
         self.input.setPlaceholderText(self._placeholder())
         self.files_panel.set_folder(self.workspace)
-        self._left.setStretch(0, 1 if self.files_panel.folder else 0)     # (a tree: the whole height; a hint: small)
-        self._left.setStretch(1, 0 if self.files_panel.folder else 1)
+        self._left_stretch()
         if not self.workspace:
             self.work_bar.hide()
             return
@@ -978,6 +1021,20 @@ class ChatWindow(QWidget):
             self.model_btn.setStyleSheet(f"background:{st.accent}; color:{st.on_accent};")
         else:
             self.model_btn.setStyleSheet("")
+
+    def set_backdrop(self, choice: str, strength: str) -> None:
+        """Settings -> Chat background: a picture behind the messages ('style': the style's own, 'none', one of
+        the pictures, 'own:<file>': the user's own) - in the small and the big chat."""
+        self.backdrop.set(choice, strength)
+        self._style_view()
+        self.view.viewport().update()
+
+    def _style_view(self) -> None:
+        """With a background the picture reaches the view's border (the text keeps its distance from it)."""
+        su = max(1, self.u // 2 + self.u % 2)
+        on = self.backdrop.active
+        self.view.setStyleSheet("QTextBrowser { padding: 0px; }" if on else "")
+        self.view.document().setDocumentMargin(4 + 2 * su if on else 4)
 
     def _composer_focus(self, on: bool) -> None:
         self.composer.setProperty("focus", on)
@@ -1258,6 +1315,7 @@ class ChatWindow(QWidget):
     def load(self, msgs: list[tuple[str, str]]) -> None:
         """Show a saved chat (role, text) in place of this one."""
         self._confirm_cb = None
+        self.confirm_info = None
         self.confirm.hide()
         self.drop_choice()
         self.msgs = [Msg(r, t) for r, t in msgs] or [Msg("cat", GREETING)]
@@ -1293,6 +1351,19 @@ class ChatWindow(QWidget):
         self.add("user", shown)
         self.send_requested.emit(text)
 
+    def send_external(self, text: str, files: list[Attachment]) -> bool:
+        """A message written elsewhere (the phone), sent like one typed here - the message box here keeps its
+        own draft.  Not while the cat works or a card waits (False)."""
+        text = text.strip()
+        if self._busy or self._confirm_cb is not None or (not text and not files):
+            return False
+        self.hide_history()
+        self._outgoing = list(files)[:MAX_FILES]
+        shown = "\n".join(([text] if text else []) + [a.label for a in self._outgoing])
+        self.add("user", shown)
+        self.send_requested.emit(text)
+        return True
+
     def add(self, role: str, text: str) -> None:
         self.msgs.append(Msg(role, text))
         self._mark()
@@ -1311,6 +1382,7 @@ class ChatWindow(QWidget):
     def reset(self) -> None:
         """Start over: fresh history, no pending confirmation, input enabled."""
         self._confirm_cb = None
+        self.confirm_info = None
         self.confirm.hide()
         self.msgs = [Msg("cat", GREETING)]
         self.set_busy(False)
@@ -1359,13 +1431,19 @@ class ChatWindow(QWidget):
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)
 
-    def ask_confirm(self, text: str, cb: Callable[[str], None], allow_always: bool = False) -> None:
+    def ask_confirm(self, text: str, cb: Callable[[str], None], allow_always: bool = False,
+                    always_tip: str = "", yes_label: str = "YES") -> None:
         """Show a Yes/No card (plus ALWAYS for low-risk actions). ``cb`` gets
-        "yes", "always" or "no"."""
+        "yes", "always" or "no".  ``always_tip``: what ALWAYS means here (admin rights: this chat only);
+        ``yes_label``: the yes button (admin rights: NOW - just this once)."""
         self._confirm_cb = cb
+        self._card_seq += 1
+        self.confirm_info = {"id": self._card_seq, "text": text, "always": bool(allow_always), "yes": yes_label}
         self.confirm_label.setText(f"🐾 <b>May I?</b> {html.escape(text)}")
         self.confirm_label.setTextFormat(Qt.TextFormat.RichText)
+        self.yes_btn.setText(yes_label)
         self.always_btn.setVisible(allow_always)
+        self.always_btn.setToolTip(always_tip or "Yes, and don't ask again for this kind of action")
         self.confirm.show()
         self.yes_btn.setFocus()
 
@@ -1373,6 +1451,8 @@ class ChatWindow(QWidget):
         """A card with its own answers: ``options`` are (key, BUTTON TEXT); ``cb`` gets the key.
         ``text`` is already HTML."""
         self._choice_cb = cb
+        self._card_seq += 1
+        self.choice_info = {"id": self._card_seq, "html": text, "options": [[k, lab] for k, lab in options]}
         self.choice_label.setText(text)
         for b in self._choice_btns:
             self._choice_row.removeWidget(b)
@@ -1391,19 +1471,36 @@ class ChatWindow(QWidget):
 
     def _chose(self, key: str) -> None:
         cb, self._choice_cb = self._choice_cb, None
+        self.choice_info = None
         self.choice.hide()
         if cb is not None:
             cb(key)
 
     def drop_choice(self) -> None:
         self._choice_cb = None
+        self.choice_info = None
         self.choice.hide()
 
     def _answer(self, answer: str) -> None:
         cb, self._confirm_cb = self._confirm_cb, None
+        self.confirm_info = None
         self.confirm.hide()
         if cb is not None:
             cb(answer)
+
+    def answer_card(self, card: int, answer: str) -> bool:
+        """An answer from elsewhere (the phone) to the card numbered ``card`` - only if that card still waits
+        (an old answer never answers a newer card)."""
+        if self.confirm_info is not None and self.confirm_info["id"] == card and self._confirm_cb is not None:
+            if answer in ("yes", "no") or (answer == "always" and self.confirm_info["always"]):
+                self._answer(answer)
+                return True
+            return False
+        if self.choice_info is not None and self.choice_info["id"] == card and self._choice_cb is not None:
+            if any(k == answer for k, _lab in self.choice_info["options"]):
+                self._chose(answer)
+                return True
+        return False
 
     def _mark(self) -> None:
         self._dirty = True

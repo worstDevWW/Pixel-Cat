@@ -11,6 +11,9 @@ winrt-Windows.Media>=3,<4
 winrt-Windows.Foundation>=3,<4
 winrt-Windows.Foundation.Collections>=3,<4
 winrt-Windows.Storage.Streams>=3,<4
+# the phone link (Settings -> Phone): its TLS certificate, the QR codes
+cryptography>=42
+segno>=1.6,<2
 
 # Build (only needed to produce the .exe)
 pyinstaller>=6.3

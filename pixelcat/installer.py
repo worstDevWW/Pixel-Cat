@@ -238,6 +238,14 @@ def uninstall(lay: Layout, delete_data: bool) -> list[str]:
                 left.append(str(link))
     _remove_autostart(lay)
     _delete_key(lay.uninstall_key)
+    if not os.environ.get("PIXELCAT_TEST_ROOT") and not os.environ.get("PIXELCAT_INSTANCE"):
+        try:                                     # (long-term tasks' admin parts: Windows asks once to remove them)
+            from .llm.adminpart import AdminParts
+
+            if not AdminParts().purge():
+                left.append("the admin parts in C:\\Program Files\\PixelCat (Windows' admin prompt was declined)")
+        except Exception:  # noqa: BLE001 - uninstalling goes on
+            log.exception("couldn't remove the admin parts")
     log.info("uninstalled Pixel Cat (data %s)", "deleted" if delete_data else "kept")
     if delete_data and lay.data_dir.exists():
         root = logging.getLogger()

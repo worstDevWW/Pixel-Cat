@@ -630,6 +630,7 @@ class VBoxManager:
         if self._files is None:
             self._files = ToolBox(self.cfg, AppHooks(lambda a: "", lambda s, label: "", lambda: "",
                                                      lambda t: "", os.getpid()))
+            self._files.admin_check = lambda *_a: False   # (the VM's files never use the PC's admin rights)
         self._files.set_workspace(self.spaces.folder(self.space_id) if self.space_id else None)
         self._files.extra_roots = [self.workspace.resolve()] if self.workspace is not None else []
         return self._files
